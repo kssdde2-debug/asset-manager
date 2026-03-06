@@ -668,7 +668,7 @@ function HeldStocksTab({ data, setData }) {
   const editStock = () => {
     const updated = data.held_stocks.map((x) =>
       x.id === selected.id
-        ? { ...x, current_price: form.current_price ? parseFloat(form.current_price) : x.current_price, reason: form.reason, stop_loss: form.stop_loss ? parseFloat(form.stop_loss) : null, memo: form.memo }
+        ? { ...x, quantity: form.quantity ? parseFloat(form.quantity) : x.quantity, buy_price: form.buy_price ? parseFloat(form.buy_price) : x.buy_price, current_price: form.current_price ? parseFloat(form.current_price) : x.current_price, reason: form.reason, stop_loss: form.stop_loss ? parseFloat(form.stop_loss) : null, memo: form.memo }
         : x
     );
     const nd = { ...data, held_stocks: updated };
@@ -814,7 +814,11 @@ function HeldStocksTab({ data, setData }) {
       {/* 수정 모달 */}
       {modal === "edit" && selected && (
         <Modal title={`수정 — ${selected.name}`} onClose={() => setModal(null)}>
-          <Input label="현재가 (원)" value={form.current_price} onChange={(v) => setForm({ ...form, current_price: v })} type="number" placeholder="현재 주가 입력" />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <Input label="보유 수량" value={form.quantity} onChange={(v) => setForm({ ...form, quantity: v })} type="number" />
+            <Input label="매입 단가 (원)" value={form.buy_price} onChange={(v) => setForm({ ...form, buy_price: v })} type="number" />
+            <Input label="현재가 (원)" value={form.current_price} onChange={(v) => setForm({ ...form, current_price: v })} type="number" />
+          </div>
           <Textarea label="📌 보유 이유" value={form.reason} onChange={(v) => setForm({ ...form, reason: v })} rows={3} />
           <Input label="✂️ 손절 예정가 (원, 삭제 시 빈칸)" value={form.stop_loss} onChange={(v) => setForm({ ...form, stop_loss: v })} type="number" />
           <Input label="메모" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
