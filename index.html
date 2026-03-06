@@ -1,0 +1,1974 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>💼 자산 관리</title>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: 'Noto Sans KR', sans-serif; background: #0a0e17; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0a0e17; }
+    ::-webkit-scrollbar-thumb { background: #1e2d45; border-radius: 3px; }
+    select { appearance: auto; }
+    option { background: #1a2235; color: #e2e8f0; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+// ══════════════════════════════════════════════════════════
+// 상수 & 유틸
+// ══════════════════════════════════════════════════════════
+const STORAGE_KEY = "asset_manager_v3";
+const API_KEY_STORAGE = "asset_manager_api_key";
+
+// Vite 빌드 환경변수 또는 localStorage에 저장된 키 사용
+function getApiKey() {
+  return localStorage.getItem(API_KEY_STORAGE) || "";
+}
+
+const fmt = (n) =>
+  n == null ? "-" : new Intl.NumberFormat("ko-KR").format(Math.round(n)) + "원";
+const fmtRaw = (n) =>
+  n == null ? "-" : new Intl.NumberFormat("ko-KR").format(Math.round(n));
+const pct = (n) =>
+  n == null ? "-" : (n >= 0 ? "+" : "") + n.toFixed(2) + "%";
+const today = () => new Date().toISOString().slice(0, 10);
+
+const INITIAL_DATA = {
+  held_stocks: [],
+  sold_stocks: [],
+  deposits: [],
+  debts: [],
+  others: [],
+  watchlist: [],
+  gold_assets: [],
+  diary_entries: [],
+  spending_plans: [],
+  investment_principles: "",
+};
+
+function loadData() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const d = JSON.parse(raw);
+      return { ...INITIAL_DATA, ...d };
+    }
+  } catch {}
+  return { ...INITIAL_DATA };
+}
+
+function saveData(data) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+}
+
+// Claude API로 야후 파이낸스 주가 조회
+async function fetchPrice(ticker) {
+  try {
+    const apiKey = getApiKey();
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" } : {}),
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 1000,
+        tools: [{ type: "web_search_20250305", name: "web_search" }],
+        messages: [
+          {
+            role: "user",
+            content: `야후 파이낸스에서 ${ticker} 의 현재 주가를 검색해서, 아래 JSON 형식으로만 답해줘. 다른 텍스트는 절대 포함하지 마:
+{"price": 숫자, "currency": "KRW 또는 USD", "name": "종목명"}
+
+티커가 .KS 또는 .KQ 로 끝나면 currency는 KRW, 그 외는 USD.
+주가를 찾지 못했으면: {"price": null, "currency": null, "name": null}`,
+          },
+        ],
+      }),
+    });
+    const data = await res.json();
+    const text = data.content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("");
+    const clean = text.replace(/```json|```/g, "").trim();
+    return JSON.parse(clean);
+  } catch {
+    return { price: null, currency: null, name: null };
+  }
+}
+
+async function fetchUsdKrw() {
+  try {
+    const apiKey = getApiKey();
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" } : {}),
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 200,
+        tools: [{ type: "web_search_20250305", name: "web_search" }],
+        messages: [
+          {
+            role: "user",
+            content: `현재 USD/KRW 환율을 검색해서 숫자만 답해줘. 예: 1345.5`,
+          },
+        ],
+      }),
+    });
+    const data = await res.json();
+    const text = data.content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("")
+      .replace(/[^0-9.]/g, "");
+    return parseFloat(text) || 1350;
+  } catch {
+    return 1350;
+  }
+}
+
+// ══════════════════════════════════════════════════════════
+// 수익률 계산 로직
+// ══════════════════════════════════════════════════════════
+const FEE_RATE = 0.00015; // 키움증권 수수료 0.015%
+const TAX_SELL = 0.002;   // 증권거래세 0.20% (매도 시)
+
+function calcHeldStats(stocks) {
+  let totalBuy = 0, totalEval = 0, totalBuyCost = 0, totalSellCost = 0;
+  for (const s of stocks) {
+    const buyAmt = s.buy_price * s.quantity;
+    const evalAmt = (s.current_price ?? s.buy_price) * s.quantity;
+    totalBuy += buyAmt;
+    totalEval += evalAmt;
+    totalBuyCost += buyAmt * FEE_RATE;
+    totalSellCost += evalAmt * (FEE_RATE + TAX_SELL);
+  }
+  const totalFee = totalBuyCost + totalSellCost;
+  const profit = totalEval - totalBuy - totalFee;
+  const rate = totalBuy ? (profit / totalBuy) * 100 : 0;
+  return { totalBuy, totalEval, profit, rate, totalFee };
+}
+
+function calcSoldStats(stocks) {
+  let totalBuy = 0, totalSell = 0;
+  for (const s of stocks) {
+    totalBuy += s.buy_price * s.quantity;
+    totalSell += s.sell_price * s.quantity;
+  }
+  const profit = totalSell - totalBuy;
+  const rate = totalBuy ? (profit / totalBuy) * 100 : 0;
+  return { totalBuy, totalSell, profit, rate };
+}
+
+function calcGoldStats(goldAssets) {
+  const TAX_RATE = 0.099;
+  let totalBuy = 0, totalValue = 0;
+  for (const g of goldAssets) {
+    totalBuy += g.buy_amount;
+    totalValue += g.current_value;
+  }
+  const afterTax = totalValue * (1 - TAX_RATE);
+  const profit = afterTax - totalBuy;
+  const rate = totalBuy ? (profit / totalBuy) * 100 : 0;
+  return { totalBuy, totalValue, afterTax, profit, rate };
+}
+
+// ══════════════════════════════════════════════════════════
+// 디자인 토큰
+// ══════════════════════════════════════════════════════════
+const C = {
+  bg: "#0a0e17",
+  bgCard: "#111827",
+  bgInput: "#1a2235",
+  border: "#1e2d45",
+  borderLight: "#253550",
+  accent: "#3b82f6",
+  accentGlow: "#3b82f620",
+  green: "#10b981",
+  greenGlow: "#10b98120",
+  red: "#ef4444",
+  redGlow: "#ef444420",
+  yellow: "#f59e0b",
+  text: "#e2e8f0",
+  textMuted: "#64748b",
+  textDim: "#334155",
+};
+
+// ══════════════════════════════════════════════════════════
+// 공통 UI 컴포넌트
+// ══════════════════════════════════════════════════════════
+const Card = ({ children, style }) => (
+  <div
+    style={{
+      background: C.bgCard,
+      border: `1px solid ${C.border}`,
+      borderRadius: 12,
+      padding: "20px 24px",
+      ...style,
+    }}
+  >
+    {children}
+  </div>
+);
+
+const Btn = ({ children, onClick, variant = "default", size = "md", disabled, style }) => {
+  const base = {
+    border: "none",
+    borderRadius: 8,
+    cursor: disabled ? "not-allowed" : "pointer",
+    fontWeight: 600,
+    fontFamily: "inherit",
+    transition: "all 0.15s",
+    opacity: disabled ? 0.5 : 1,
+    ...style,
+  };
+  const sizes = {
+    sm: { padding: "6px 12px", fontSize: 12 },
+    md: { padding: "9px 18px", fontSize: 13 },
+    lg: { padding: "12px 24px", fontSize: 14 },
+  };
+  const variants = {
+    default: { background: C.bgInput, color: C.text, border: `1px solid ${C.border}` },
+    primary: { background: C.accent, color: "#fff" },
+    danger: { background: C.red, color: "#fff" },
+    ghost: { background: "transparent", color: C.textMuted, border: `1px solid ${C.border}` },
+    success: { background: C.green, color: "#fff" },
+  };
+  return (
+    <button
+      onClick={disabled ? undefined : onClick}
+      style={{ ...base, ...sizes[size], ...variants[variant] }}
+    >
+      {children}
+    </button>
+  );
+};
+
+const Input = ({ label, value, onChange, type = "text", placeholder, required, hint }) => (
+  <div style={{ marginBottom: 16 }}>
+    {label && (
+      <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>
+        {label} {required && <span style={{ color: C.red }}>*</span>}
+      </label>
+    )}
+    <input
+      type={type}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      style={{
+        width: "100%",
+        background: C.bgInput,
+        border: `1px solid ${C.border}`,
+        borderRadius: 8,
+        padding: "10px 14px",
+        color: C.text,
+        fontSize: 13,
+        fontFamily: "inherit",
+        outline: "none",
+        boxSizing: "border-box",
+      }}
+    />
+    {hint && <p style={{ fontSize: 11, color: C.textMuted, marginTop: 4 }}>{hint}</p>}
+  </div>
+);
+
+const Textarea = ({ label, value, onChange, placeholder, rows = 3 }) => (
+  <div style={{ marginBottom: 16 }}>
+    {label && (
+      <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>
+        {label}
+      </label>
+    )}
+    <textarea
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      rows={rows}
+      style={{
+        width: "100%",
+        background: C.bgInput,
+        border: `1px solid ${C.border}`,
+        borderRadius: 8,
+        padding: "10px 14px",
+        color: C.text,
+        fontSize: 13,
+        fontFamily: "inherit",
+        outline: "none",
+        resize: "vertical",
+        boxSizing: "border-box",
+      }}
+    />
+  </div>
+);
+
+const Badge = ({ children, color = C.accent }) => (
+  <span
+    style={{
+      background: color + "22",
+      color,
+      border: `1px solid ${color}44`,
+      borderRadius: 6,
+      padding: "2px 8px",
+      fontSize: 11,
+      fontWeight: 600,
+    }}
+  >
+    {children}
+  </span>
+);
+
+const StatBox = ({ label, value, sub, color = C.text }) => (
+  <div style={{ padding: "16px 20px", background: C.bgInput, borderRadius: 10, border: `1px solid ${C.border}` }}>
+    <div style={{ fontSize: 11, color: C.textMuted, marginBottom: 6, fontWeight: 500, textTransform: "uppercase", letterSpacing: "0.05em" }}>{label}</div>
+    <div style={{ fontSize: 20, fontWeight: 700, color, fontVariantNumeric: "tabular-nums" }}>{value}</div>
+    {sub && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>{sub}</div>}
+  </div>
+);
+
+const Modal = ({ title, children, onClose }) => (
+  <div
+    style={{
+      position: "fixed", inset: 0, background: "#00000099", zIndex: 100,
+      display: "flex", alignItems: "center", justifyContent: "center",
+    }}
+    onClick={(e) => e.target === e.currentTarget && onClose()}
+  >
+    <div
+      style={{
+        background: C.bgCard, border: `1px solid ${C.border}`, borderRadius: 16,
+        padding: "28px 32px", width: "100%", maxWidth: 520,
+        maxHeight: "90vh", overflowY: "auto", boxShadow: "0 24px 64px #00000088",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+        <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: C.text }}>{title}</h2>
+        <button onClick={onClose} style={{ background: "none", border: "none", color: C.textMuted, fontSize: 20, cursor: "pointer" }}>✕</button>
+      </div>
+      {children}
+    </div>
+  </div>
+);
+
+const ProfitText = ({ value, size = 14 }) => (
+  <span style={{ color: value >= 0 ? C.green : C.red, fontWeight: 600, fontSize: size }}>
+    {value >= 0 ? "+" : ""}{value?.toFixed(2)}%
+  </span>
+);
+
+const AmountText = ({ value, size = 14 }) => (
+  <span style={{ color: value >= 0 ? C.green : C.red, fontWeight: 600, fontSize: size }}>
+    {value >= 0 ? "+" : ""}{fmt(value)}
+  </span>
+);
+
+// ══════════════════════════════════════════════════════════
+// 탭 네비게이션
+// ══════════════════════════════════════════════════════════
+const TABS = [
+  { id: "dashboard", label: "📊 대시보드" },
+  { id: "held", label: "📈 보유 주식" },
+  { id: "sold", label: "💰 매도 주식" },
+  { id: "gold", label: "🥇 금 자산" },
+  { id: "deposits", label: "🏦 예금" },
+  { id: "debts", label: "💳 부채" },
+  { id: "others", label: "🗂 기타 자산" },
+  { id: "diary", label: "📝 감정일지" },
+  { id: "spending", label: "💸 지출예정" },
+  { id: "scanner", label: "🔭 기술 분석" },
+];
+
+// ══════════════════════════════════════════════════════════
+// 파이 차트 컴포넌트
+// ══════════════════════════════════════════════════════════
+function PieChart({ segments }) {
+  const filtered = segments.filter((s) => s.value > 0);
+  const total = filtered.reduce((s, seg) => s + seg.value, 0);
+  if (total === 0) return null;
+  const size = 180;
+  const cx = size / 2, cy = size / 2, r = 75;
+  let cur = -Math.PI / 2;
+  const arcs = filtered.map((seg) => {
+    const angle = (seg.value / total) * 2 * Math.PI;
+    const x1 = cx + r * Math.cos(cur), y1 = cy + r * Math.sin(cur);
+    const x2 = cx + r * Math.cos(cur + angle), y2 = cy + r * Math.sin(cur + angle);
+    const large = angle > Math.PI ? 1 : 0;
+    const d = filtered.length === 1
+      ? `M${cx},${cy - r} A${r},${r} 0 1 1 ${cx - 0.01},${cy - r} Z`
+      : `M${cx},${cy} L${x1},${y1} A${r},${r} 0 ${large} 1 ${x2},${y2} Z`;
+    cur += angle;
+    return { d, color: seg.color, label: seg.label, pct: ((seg.value / total) * 100).toFixed(1), value: seg.value };
+  });
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 28, justifyContent: "center" }}>
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        {arcs.map((a, i) => <path key={i} d={a.d} fill={a.color} stroke={C.bgCard} strokeWidth="2" />)}
+      </svg>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {arcs.map((a, i) => (
+          <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+            <div style={{ width: 12, height: 12, borderRadius: 3, background: a.color, flexShrink: 0 }} />
+            <span style={{ color: C.text }}>{a.label} <b>{a.pct}%</b></span>
+            <span style={{ color: C.textMuted, fontSize: 11 }}>{fmt(a.value)}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 대시보드 탭
+// ══════════════════════════════════════════════════════════
+function DashboardTab({ data, setData }) {
+  const held = calcHeldStats(data.held_stocks);
+  const sold = calcSoldStats(data.sold_stocks);
+  const gold = calcGoldStats(data.gold_assets);
+  const depTotal = data.deposits.reduce((s, d) => s + d.amount, 0);
+  const depInterest = data.deposits.reduce((s, d) => s + d.amount * d.interest_rate / 100, 0);
+  const debtTotal = data.debts.reduce((s, d) => s + d.amount, 0);
+  const debtCost = data.debts.reduce((s, d) => { const pm = d.period_months || 12; return s + d.amount * (d.interest_rate / 100) * (pm / 12); }, 0);
+  const othersTotal = data.others.reduce((s, o) => s + o.amount, 0);
+  const netInterest = depInterest - debtCost;
+  const spendingTotal = data.spending_plans.reduce((s, p) => s + p.amount, 0);
+
+  // 순자산: 매도 주식 제외
+  const netAssets = held.totalEval + depTotal - debtTotal + othersTotal + gold.afterTax;
+
+  // 수익률 (매도 제외)
+  const investedBase = held.totalBuy + depTotal + gold.totalBuy;
+  const expectedProfit = held.profit + netInterest + gold.profit;
+  const expectedRate = investedBase ? (expectedProfit / investedBase) * 100 : 0;
+
+  // 손절 경고 종목
+  const stopAlerts = data.held_stocks.filter((s) => {
+    if (!s.stop_loss) return false;
+    return (s.current_price ?? s.buy_price) <= s.stop_loss * 1.05;
+  });
+
+  // 오늘 일지
+  const todayEntry = data.diary_entries.find((e) => e.date === today());
+  const moodEmoji = (m) => ({ great: "🤩", good: "😊", neutral: "😐", bad: "😟", terrible: "😱" }[m] || "😐");
+
+  const savePrinciples = (v) => { const nd = { ...data, investment_principles: v }; setData(nd); saveData(nd); };
+
+  return (
+    <div>
+      {/* 손절 알림 */}
+      {stopAlerts.length > 0 && (
+        <div style={{ background: C.red + "18", border: `1px solid ${C.red}44`, borderRadius: 10, padding: "14px 18px", marginBottom: 24 }}>
+          <div style={{ fontWeight: 700, color: C.red, marginBottom: 8 }}>🔴 손절 알림</div>
+          {stopAlerts.map((s) => {
+            const curr = s.current_price ?? s.buy_price;
+            const isBelow = curr <= s.stop_loss;
+            return (
+              <div key={s.id} style={{ fontSize: 13, color: C.text, marginBottom: 4 }}>
+                <b>{s.name}</b> — 현재가 {fmt(curr)} {isBelow ? "≤" : "근접"} 손절가 {fmt(s.stop_loss)}
+                {isBelow ? " 🔴 매도 검토 필요" : " 🟡 손절가 5% 이내"}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 투자 원칙 */}
+      <Card style={{ marginBottom: 16 }}>
+        <h3 style={{ margin: "0 0 12px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>📜 나의 투자 원칙</h3>
+        <Textarea
+          value={data.investment_principles}
+          onChange={savePrinciples}
+          placeholder="나만의 투자 원칙을 적어보세요... (자동 저장됩니다)"
+          rows={4}
+        />
+      </Card>
+
+      {/* 순자산 & 수익률 */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 24 }}>
+        <StatBox label="순자산 합계" value={fmt(netAssets)} sub="보유주식 + 예금 - 부채 + 기타 + 금(세후)" color={C.accent} />
+        <StatBox
+          label="🔮 기대 수익률"
+          value={pct(expectedRate)}
+          sub={`${fmt(expectedProfit)} 기대 수익`}
+          color={expectedRate >= 0 ? C.green : C.red}
+        />
+      </div>
+
+      {/* 자산 분배 차트 */}
+      <Card style={{ marginBottom: 16 }}>
+        <h3 style={{ margin: "0 0 16px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>🥧 자산 분배 비율</h3>
+        <PieChart segments={[
+          { label: "보유 주식", value: held.totalEval, color: C.accent },
+          { label: "예금", value: depTotal, color: C.green },
+          { label: "금 자산 (세후)", value: gold.afterTax, color: C.yellow },
+          { label: "기타 자산", value: othersTotal, color: "#8b5cf6" },
+          { label: "부채", value: debtTotal, color: C.red },
+        ]} />
+      </Card>
+
+      {/* 보유 주식 섹션 */}
+      <Card style={{ marginBottom: 16 }}>
+        <h3 style={{ margin: "0 0 16px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>📈 보유 주식</h3>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
+          <StatBox label="매입 총액" value={fmt(held.totalBuy)} />
+          <StatBox label="평가 금액" value={fmt(held.totalEval)} />
+          <StatBox label="평가 손익" value={fmt(held.profit)} sub={pct(held.rate)} color={held.profit >= 0 ? C.green : C.red} />
+        </div>
+      </Card>
+
+      {/* 매도 실현 손익 (순자산 미포함) */}
+      {sold.totalBuy > 0 && (
+        <Card style={{ marginBottom: 16 }}>
+          <h3 style={{ margin: "0 0 16px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>
+            💰 매도 실현 손익 <span style={{ fontSize: 11, color: C.textDim, fontWeight: 400, textTransform: "none" }}>(참고용 · 순자산 미포함)</span>
+          </h3>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
+            <StatBox label="매도 매입" value={fmt(sold.totalBuy)} />
+            <StatBox label="매도 수령" value={fmt(sold.totalSell)} />
+            <StatBox label="실현 손익" value={fmt(sold.profit)} sub={pct(sold.rate)} color={sold.profit >= 0 ? C.green : C.red} />
+          </div>
+        </Card>
+      )}
+
+      {/* 금 자산 섹션 */}
+      {gold.totalBuy > 0 && (
+        <Card style={{ marginBottom: 16 }}>
+          <h3 style={{ margin: "0 0 16px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>🥇 금 자산</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10 }}>
+            <StatBox label="매입 합계" value={fmt(gold.totalBuy)} />
+            <StatBox label="현재 평가" value={fmt(gold.totalValue)} />
+            <StatBox label="세후 가치 (9.9%)" value={fmt(gold.afterTax)} color={C.yellow} />
+            <StatBox label="세후 손익" value={fmt(gold.profit)} sub={pct(gold.rate)} color={gold.profit >= 0 ? C.green : C.red} />
+          </div>
+        </Card>
+      )}
+
+      {/* 금융 섹션 */}
+      <Card style={{ marginBottom: 16 }}>
+        <h3 style={{ margin: "0 0 16px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>🏦 금융자산</h3>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10 }}>
+          <StatBox label="예금 합계" value={fmt(depTotal)} />
+          <StatBox label="연이자 수익" value={fmt(depInterest)} color={C.green} />
+          <StatBox label="부채 합계" value={fmt(debtTotal)} color={C.red} />
+          <StatBox label="이자 비용" value={fmt(debtCost)} color={C.red} />
+        </div>
+        <div style={{ marginTop: 10, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <StatBox label="금융 순자산" value={fmt(depTotal - debtTotal)} color={depTotal - debtTotal >= 0 ? C.green : C.red} />
+          <StatBox label="금융 순수익" value={fmt(netInterest)} sub={depTotal ? pct((netInterest / depTotal) * 100) + " (예금 기준)" : ""} color={netInterest >= 0 ? C.green : C.red} />
+        </div>
+      </Card>
+
+      {/* 기타 자산 */}
+      {othersTotal > 0 && (
+        <Card style={{ marginBottom: 16 }}>
+          <h3 style={{ margin: "0 0 12px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>🗂 기타 자산</h3>
+          <StatBox label="기타 합계" value={fmt(othersTotal)} />
+        </Card>
+      )}
+
+      {/* 오늘의 투자 감정 */}
+      <Card style={{ marginBottom: 16 }}>
+        <h3 style={{ margin: "0 0 12px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>📝 오늘의 투자 감정</h3>
+        {todayEntry ? (
+          <div style={{ display: "flex", gap: 12, alignItems: "center", background: C.bgInput, borderRadius: 8, padding: "12px 16px" }}>
+            <span style={{ fontSize: 24 }}>{moodEmoji(todayEntry.mood)}</span>
+            <p style={{ margin: 0, fontSize: 13, color: C.text, lineHeight: 1.5, flex: 1 }}>{todayEntry.content}</p>
+          </div>
+        ) : (
+          <p style={{ color: C.textMuted, fontSize: 13, margin: 0 }}>오늘 아직 기록이 없습니다. 감정일지 탭에서 오늘의 투자 감정을 기록해보세요.</p>
+        )}
+      </Card>
+
+      {/* 지출 예정 요약 */}
+      {spendingTotal > 0 && (
+        <Card>
+          <h3 style={{ margin: "0 0 12px", fontSize: 14, color: C.textMuted, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em" }}>💸 지출 예정</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <StatBox label="지출 예정 합계" value={fmt(spendingTotal)} color={C.red} />
+            <StatBox label="지출 후 예상 순자산" value={fmt(netAssets - spendingTotal)} color={netAssets - spendingTotal >= 0 ? C.green : C.red} />
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 보유 주식 탭
+// ══════════════════════════════════════════════════════════
+function HeldStocksTab({ data, setData }) {
+  const [modal, setModal] = useState(null); // "add" | "edit" | "detail"
+  const [selected, setSelected] = useState(null);
+  const [loading, setLoading] = useState({});
+  const [marketFilter, setMarketFilter] = useState("전체");
+  const [form, setForm] = useState({
+    name: "", ticker: "", currency: "KRW", quantity: "", buy_price: "",
+    reason: "", stop_loss: "", memo: "", market: "국내",
+  });
+
+  const resetForm = () => setForm({ name: "", ticker: "", currency: "KRW", quantity: "", buy_price: "", current_price: "", reason: "", stop_loss: "", memo: "", market: "국내" });
+
+  const openAdd = () => { resetForm(); setForm((f) => ({ ...f, market: marketFilter === "전체" ? "국내" : marketFilter })); setModal("add"); };
+  const openEdit = (s) => { setSelected(s); setForm({ ...s, quantity: String(s.quantity), buy_price: String(s.buy_price), current_price: String(s.current_price ?? s.buy_price), stop_loss: s.stop_loss ? String(s.stop_loss) : "" }); setModal("edit"); };
+  const openDetail = (s) => { setSelected(s); setModal("detail"); };
+
+  const refreshPrice = async (id) => {
+    const s = data.held_stocks.find((x) => x.id === id);
+    if (!s?.ticker) return;
+    setLoading((l) => ({ ...l, [id]: true }));
+    const result = await fetchPrice(s.ticker);
+    if (result.price) {
+      let price = result.price;
+      if (result.currency === "USD") {
+        const rate = await fetchUsdKrw();
+        price = price * rate;
+      }
+      const updated = data.held_stocks.map((x) =>
+        x.id === id ? { ...x, current_price: price, last_updated: new Date().toLocaleString("ko-KR") } : x
+      );
+      const nd = { ...data, held_stocks: updated };
+      setData(nd); saveData(nd);
+    }
+    setLoading((l) => ({ ...l, [id]: false }));
+  };
+
+  const refreshAll = async () => {
+    for (const s of data.held_stocks) {
+      if (s.ticker) await refreshPrice(s.id);
+    }
+  };
+
+  const addStock = () => {
+    if (!form.name || !form.buy_price || !form.quantity) return;
+    const id = Date.now().toString();
+    const s = {
+      id, name: form.name, ticker: form.ticker, currency: form.currency,
+      quantity: parseFloat(form.quantity), buy_price: parseFloat(form.buy_price),
+      current_price: parseFloat(form.current_price || form.buy_price),
+      reason: form.reason, stop_loss: form.stop_loss ? parseFloat(form.stop_loss) : null,
+      memo: form.memo, market: form.market || "국내", added: today(),
+    };
+    const nd = { ...data, held_stocks: [...data.held_stocks, s] };
+    setData(nd); saveData(nd);
+    setModal(null);
+  };
+
+  const editStock = () => {
+    const updated = data.held_stocks.map((x) =>
+      x.id === selected.id
+        ? { ...x, current_price: form.current_price ? parseFloat(form.current_price) : x.current_price, reason: form.reason, stop_loss: form.stop_loss ? parseFloat(form.stop_loss) : null, memo: form.memo }
+        : x
+    );
+    const nd = { ...data, held_stocks: updated };
+    setData(nd); saveData(nd); setModal(null);
+  };
+
+  const delStock = (id) => {
+    const nd = { ...data, held_stocks: data.held_stocks.filter((x) => x.id !== id) };
+    setData(nd); saveData(nd);
+  };
+
+  const filteredStocks = marketFilter === "전체" ? data.held_stocks : data.held_stocks.filter((s) => (s.market || "국내") === marketFilter);
+  const { totalBuy, totalEval, profit, rate, totalFee } = calcHeldStats(filteredStocks);
+  const filteredQty = filteredStocks.reduce((s, st) => s + st.quantity, 0);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>보유 주식</h2>
+        <div style={{ display: "flex", gap: 8 }}>
+          <Btn onClick={openAdd} variant="primary" size="sm">+ 종목 추가</Btn>
+        </div>
+      </div>
+
+      {/* 시장 필터 */}
+      <div style={{ display: "flex", gap: 6, marginBottom: 16 }}>
+        {["전체", "국내", "해외", "ISA"].map((f) => {
+          const cnt = f === "전체" ? data.held_stocks.length : data.held_stocks.filter((s) => (s.market || "국내") === f).length;
+          return <Btn key={f} onClick={() => setMarketFilter(f)} variant={marketFilter === f ? "primary" : "ghost"} size="sm">{f} ({cnt})</Btn>;
+        })}
+      </div>
+
+      {/* 합계 — 현재 필터 기준 */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 10, marginBottom: 20 }}>
+        <StatBox label="종목 수 / 수량" value={`${filteredStocks.length}종목`} sub={`${filteredQty.toLocaleString()}주`} />
+        <StatBox label="매입 총액" value={fmt(totalBuy)} />
+        <StatBox label="평가 금액" value={fmt(totalEval)} />
+        <StatBox label="세금·수수료" value={fmt(totalFee)} sub="수수료 0.015%×2 + 거래세 0.2%" />
+        <StatBox label="실현 손익 (세후)" value={fmt(profit)} color={profit >= 0 ? C.green : C.red} />
+        <StatBox label="수익률 (세후)" value={pct(rate)} color={rate >= 0 ? C.green : C.red} />
+      </div>
+
+      {/* 종목 목록 */}
+      {data.held_stocks.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>보유 주식이 없습니다. 종목을 추가해주세요.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {data.held_stocks.filter((s) => marketFilter === "전체" || (s.market || "국내") === marketFilter).map((s) => {
+            const curr = s.current_price ?? s.buy_price;
+            const buyT = s.buy_price * s.quantity;
+            const evalT = curr * s.quantity;
+            const fee = buyT * FEE_RATE + evalT * (FEE_RATE + TAX_SELL);
+            const p = evalT - buyT - fee;
+            const r = buyT ? (p / buyT) * 100 : 0;
+            const stop = s.stop_loss;
+            const stopStatus = stop
+              ? curr <= stop ? "🔴" : curr <= stop * 1.05 ? "🟡" : "🟢"
+              : "⚪";
+            const mktColor = (s.market || "국내") === "해외" ? C.yellow : (s.market || "국내") === "ISA" ? C.green : C.accent;
+            return (
+              <Card key={s.id} style={{ padding: "16px 20px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+                      <span style={{ fontWeight: 700, fontSize: 15, color: C.text }}>{s.name}</span>
+                      <Badge color={mktColor}>{s.market || "국내"}</Badge>
+                      {s.ticker && <Badge color={C.accent}>{s.ticker}</Badge>}
+                      {stop && <span title={`손절가: ${fmt(stop)}`}>{stopStatus}</span>}
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(5, auto)", gap: "4px 20px", fontSize: 13 }}>
+                      <span style={{ color: C.textMuted }}>수량</span>
+                      <span style={{ color: C.textMuted }}>매입가</span>
+                      <span style={{ color: C.textMuted }}>현재가</span>
+                      <span style={{ color: C.textMuted }}>평가손익</span>
+                      <span style={{ color: C.textMuted }}>수익률</span>
+                      <span style={{ color: C.text }}>{s.quantity.toLocaleString()}주</span>
+                      <span style={{ color: C.text }}>{fmt(s.buy_price)}</span>
+                      <span style={{ color: C.text }}>{fmt(curr)}</span>
+                      <AmountText value={p} />
+                      <ProfitText value={r} />
+                    </div>
+                    {s.reason && (
+                      <div style={{ marginTop: 8, fontSize: 12, color: C.textMuted, background: C.bgInput, borderRadius: 6, padding: "6px 10px" }}>
+                        📌 {s.reason}
+                      </div>
+                    )}
+                    {stop && (
+                      <div style={{ marginTop: 4, fontSize: 12, color: curr <= stop ? C.red : curr <= stop * 1.05 ? C.yellow : C.textMuted }}>
+                        ✂️ 손절가 {fmt(stop)} ({curr <= stop ? "매도 검토 필요" : curr <= stop * 1.05 ? "손절가 근접" : `여유 ${(((curr - stop) / curr) * 100).toFixed(1)}%`})
+                      </div>
+                    )}
+                    <div style={{ fontSize: 11, color: C.textDim, marginTop: 4 }}>등록: {s.added}</div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginLeft: 16 }}>
+                    <Btn onClick={() => openDetail(s)} size="sm" variant="ghost">상세</Btn>
+                    <Btn onClick={() => openEdit(s)} size="sm" variant="ghost">수정</Btn>
+                    <Btn onClick={() => delStock(s.id)} size="sm" variant="danger">삭제</Btn>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 추가 모달 */}
+      {modal === "add" && (
+        <Modal title="보유 주식 추가" onClose={() => setModal(null)}>
+          <Input label="종목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required placeholder="삼성전자" />
+          <Input label="티커" value={form.ticker} onChange={(v) => setForm({ ...form, ticker: v })} placeholder="005930.KS / AAPL" hint="야후 파이낸스 티커. 한국 주식은 종목코드.KS, 미국은 심볼 그대로" />
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 12 }}>
+            <Input label="보유 수량" value={form.quantity} onChange={(v) => setForm({ ...form, quantity: v })} type="number" placeholder="100" required />
+            <Input label="매입 단가 (원)" value={form.buy_price} onChange={(v) => setForm({ ...form, buy_price: v })} type="number" placeholder="70000" required />
+            <Input label="현재가 (원)" value={form.current_price} onChange={(v) => setForm({ ...form, current_price: v })} type="number" placeholder="미입력 시 매입가" />
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>통화</label>
+              <select value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })}
+                style={{ width: "100%", background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit" }}>
+                <option value="KRW">KRW (원화)</option>
+                <option value="USD">USD (달러)</option>
+              </select>
+            </div>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>시장 구분</label>
+              <select value={form.market} onChange={(e) => setForm({ ...form, market: e.target.value })}
+                style={{ width: "100%", background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit" }}>
+                <option value="국내">국내</option>
+                <option value="해외">해외</option>
+                <option value="ISA">ISA</option>
+              </select>
+            </div>
+          </div>
+          <Textarea label="📌 보유 이유" value={form.reason} onChange={(v) => setForm({ ...form, reason: v })} placeholder="예: MACD 골든크로스 + 월·주·일 상승 정렬 확인 후 진입, 반도체 업황 회복 기대..." rows={3} />
+          <Input label="✂️ 손절 예정가 (원, 선택)" value={form.stop_loss} onChange={(v) => setForm({ ...form, stop_loss: v })} type="number" placeholder="미설정 시 빈칸" />
+          <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} placeholder="기타 참고 사항" />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={addStock} variant="primary">추가</Btn>
+          </div>
+        </Modal>
+      )}
+
+      {/* 수정 모달 */}
+      {modal === "edit" && selected && (
+        <Modal title={`수정 — ${selected.name}`} onClose={() => setModal(null)}>
+          <Input label="현재가 (원)" value={form.current_price} onChange={(v) => setForm({ ...form, current_price: v })} type="number" placeholder="현재 주가 입력" />
+          <Textarea label="📌 보유 이유" value={form.reason} onChange={(v) => setForm({ ...form, reason: v })} rows={3} />
+          <Input label="✂️ 손절 예정가 (원, 삭제 시 빈칸)" value={form.stop_loss} onChange={(v) => setForm({ ...form, stop_loss: v })} type="number" />
+          <Input label="메모" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={editStock} variant="primary">저장</Btn>
+          </div>
+        </Modal>
+      )}
+
+      {/* 상세 모달 */}
+      {modal === "detail" && selected && (() => {
+        const s = data.held_stocks.find((x) => x.id === selected.id) || selected;
+        const curr = s.current_price ?? s.buy_price;
+        const buyT = s.buy_price * s.quantity;
+        const evalT = curr * s.quantity;
+        const fee = buyT * FEE_RATE + evalT * (FEE_RATE + TAX_SELL);
+        const p = evalT - buyT - fee;
+        const r = buyT ? (p / buyT) * 100 : 0;
+        const stop = s.stop_loss;
+        return (
+          <Modal title={`${s.name} 상세`} onClose={() => setModal(null)}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+              <StatBox label="매입 단가" value={fmt(s.buy_price)} />
+              <StatBox label="현재가" value={fmt(curr)} />
+              <StatBox label="보유 수량" value={`${s.quantity.toLocaleString()}주`} />
+              <StatBox label="매입 총액" value={fmt(buyT)} />
+              <StatBox label="평가 금액" value={fmt(evalT)} />
+              <StatBox label="세금·수수료" value={fmt(fee)} />
+              <StatBox label="실현 손익 (세후)" value={fmt(p)} sub={pct(r)} color={p >= 0 ? C.green : C.red} />
+            </div>
+            <div style={{ background: C.bgInput, borderRadius: 10, padding: "16px", marginBottom: 12 }}>
+              <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 8, fontWeight: 600 }}>📌 보유 이유</div>
+              <div style={{ fontSize: 13, color: s.reason ? C.text : C.textMuted, lineHeight: 1.6 }}>{s.reason || "미입력"}</div>
+            </div>
+            {stop && (
+              <div style={{ background: curr <= stop ? C.red + "18" : curr <= stop * 1.05 ? C.yellow + "18" : C.bgInput, borderRadius: 10, padding: "16px", marginBottom: 12, border: `1px solid ${curr <= stop ? C.red + "44" : curr <= stop * 1.05 ? C.yellow + "44" : C.border}` }}>
+                <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 8, fontWeight: 600 }}>✂️ 손절 관리</div>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: C.text }}>
+                  <span>손절 예정가: <b>{fmt(stop)}</b></span>
+                  <span>매입 대비: <b style={{ color: C.red }}>{pct(((stop - s.buy_price) / s.buy_price) * 100)}</b></span>
+                </div>
+                <div style={{ marginTop: 6, fontSize: 13, color: curr <= stop ? C.red : curr <= stop * 1.05 ? C.yellow : C.green, fontWeight: 600 }}>
+                  {curr <= stop ? "🔴 현재가 손절가 이하 — 매도 검토 필요" : curr <= stop * 1.05 ? "🟡 손절가 5% 이내 근접" : `🟢 손절가까지 ${(((curr - stop) / curr) * 100).toFixed(1)}% 여유`}
+                </div>
+              </div>
+            )}
+            <div style={{ fontSize: 12, color: C.textDim }}>매입일: {s.added} | 갱신: {s.last_updated}</div>
+          </Modal>
+        );
+      })()}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 매도 주식 탭
+// ══════════════════════════════════════════════════════════
+function SoldStocksTab({ data, setData }) {
+  const [modal, setModal] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [form, setForm] = useState({ name: "", ticker: "", quantity: "", buy_price: "", sell_price: "", sell_date: today(), memo: "", sell_reason: "", lesson: "", notes: "" });
+
+  const resetForm = () => setForm({ name: "", ticker: "", quantity: "", buy_price: "", sell_price: "", sell_date: today(), memo: "", sell_reason: "", lesson: "", notes: "" });
+
+  const add = () => {
+    if (!form.name || !form.quantity || !form.buy_price || !form.sell_price) return;
+    const s = { id: Date.now().toString(), ...form, quantity: parseFloat(form.quantity), buy_price: parseFloat(form.buy_price), sell_price: parseFloat(form.sell_price) };
+    const nd = { ...data, sold_stocks: [...data.sold_stocks, s] };
+    setData(nd); saveData(nd); setModal(null); resetForm();
+  };
+
+  const del = (id) => { const nd = { ...data, sold_stocks: data.sold_stocks.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const { totalBuy, totalSell, profit, rate } = calcSoldStats(data.sold_stocks);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>매도 주식</h2>
+        <Btn onClick={() => { resetForm(); setModal("add"); }} variant="primary" size="sm">+ 매도 내역 추가</Btn>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10, marginBottom: 20 }}>
+        <StatBox label="매입 총액" value={fmt(totalBuy)} />
+        <StatBox label="매도 총액" value={fmt(totalSell)} />
+        <StatBox label="실현 손익" value={fmt(profit)} color={profit >= 0 ? C.green : C.red} />
+        <StatBox label="수익률" value={pct(rate)} color={rate >= 0 ? C.green : C.red} />
+      </div>
+      {data.sold_stocks.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>매도 내역이 없습니다.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {data.sold_stocks.map((s) => {
+            const buyT = s.buy_price * s.quantity;
+            const sellT = s.sell_price * s.quantity;
+            const p = sellT - buyT;
+            const r = buyT ? (p / buyT) * 100 : 0;
+            return (
+              <Card key={s.id} style={{ padding: "16px 20px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 8 }}>
+                      <span style={{ fontWeight: 700, fontSize: 15, color: C.text }}>{s.name}</span>
+                      {s.ticker && <Badge color={C.textMuted}>{s.ticker}</Badge>}
+                      <Badge color={C.textMuted}>{s.sell_date}</Badge>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(5, auto)", gap: "4px 20px", fontSize: 13 }}>
+                      <span style={{ color: C.textMuted }}>수량</span>
+                      <span style={{ color: C.textMuted }}>매입가</span>
+                      <span style={{ color: C.textMuted }}>매도가</span>
+                      <span style={{ color: C.textMuted }}>실현 손익</span>
+                      <span style={{ color: C.textMuted }}>수익률</span>
+                      <span>{s.quantity.toLocaleString()}주</span>
+                      <span>{fmt(s.buy_price)}</span>
+                      <span>{fmt(s.sell_price)}</span>
+                      <AmountText value={p} />
+                      <ProfitText value={r} />
+                    </div>
+                    {s.sell_reason && (
+                      <div style={{ marginTop: 8, fontSize: 12, color: C.textMuted, background: C.bgInput, borderRadius: 6, padding: "6px 10px" }}>
+                        📌 판매 이유: {s.sell_reason}
+                      </div>
+                    )}
+                    {s.lesson && (
+                      <div style={{ marginTop: 4, fontSize: 12, color: C.yellow, background: C.bgInput, borderRadius: 6, padding: "6px 10px" }}>
+                        📖 배운 내용: {s.lesson}
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginLeft: 12 }}>
+                    <Btn onClick={() => { setSelected(s); setModal("detail"); }} size="sm" variant="ghost">상세</Btn>
+                    <Btn onClick={() => del(s.id)} size="sm" variant="danger">삭제</Btn>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+      {modal === "add" && (
+        <Modal title="매도 내역 추가" onClose={() => setModal(null)}>
+          <Input label="종목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required />
+          <Input label="티커 (선택)" value={form.ticker} onChange={(v) => setForm({ ...form, ticker: v })} />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <Input label="수량" value={form.quantity} onChange={(v) => setForm({ ...form, quantity: v })} type="number" required />
+            <Input label="매입 단가 (원)" value={form.buy_price} onChange={(v) => setForm({ ...form, buy_price: v })} type="number" required />
+            <Input label="매도 단가 (원)" value={form.sell_price} onChange={(v) => setForm({ ...form, sell_price: v })} type="number" required />
+          </div>
+          <Input label="매도일" value={form.sell_date} onChange={(v) => setForm({ ...form, sell_date: v })} type="date" />
+          <Textarea label="📌 판매 이유" value={form.sell_reason} onChange={(v) => setForm({ ...form, sell_reason: v })} placeholder="왜 이 종목을 매도했나요?" rows={2} />
+          <Textarea label="📖 배운 내용" value={form.lesson} onChange={(v) => setForm({ ...form, lesson: v })} placeholder="이 거래에서 배운 점은?" rows={2} />
+          <Textarea label="📝 기타 기재란" value={form.notes} onChange={(v) => setForm({ ...form, notes: v })} placeholder="추가 메모" rows={2} />
+          <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={add} variant="primary">추가</Btn>
+          </div>
+        </Modal>
+      )}
+      {modal === "detail" && selected && (() => {
+        const s = data.sold_stocks.find((x) => x.id === selected.id) || selected;
+        const buyT = s.buy_price * s.quantity;
+        const sellT = s.sell_price * s.quantity;
+        const p = sellT - buyT;
+        const r = buyT ? (p / buyT) * 100 : 0;
+        return (
+          <Modal title={`${s.name} 상세`} onClose={() => setModal(null)}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+              <StatBox label="매입 단가" value={fmt(s.buy_price)} />
+              <StatBox label="매도 단가" value={fmt(s.sell_price)} />
+              <StatBox label="수량" value={`${s.quantity.toLocaleString()}주`} />
+              <StatBox label="매도일" value={s.sell_date} />
+              <StatBox label="실현 손익" value={fmt(p)} sub={pct(r)} color={p >= 0 ? C.green : C.red} />
+              <StatBox label="매입 총액 → 매도 총액" value={`${fmt(buyT)} → ${fmt(sellT)}`} />
+            </div>
+            <div style={{ background: C.bgInput, borderRadius: 10, padding: "14px", marginBottom: 10 }}>
+              <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 600 }}>📌 판매 이유</div>
+              <div style={{ fontSize: 13, color: s.sell_reason ? C.text : C.textMuted, lineHeight: 1.6 }}>{s.sell_reason || "미입력"}</div>
+            </div>
+            <div style={{ background: C.bgInput, borderRadius: 10, padding: "14px", marginBottom: 10 }}>
+              <div style={{ fontSize: 12, color: C.yellow, marginBottom: 6, fontWeight: 600 }}>📖 배운 내용</div>
+              <div style={{ fontSize: 13, color: s.lesson ? C.text : C.textMuted, lineHeight: 1.6 }}>{s.lesson || "미입력"}</div>
+            </div>
+            {(s.notes || s.memo) && (
+              <div style={{ background: C.bgInput, borderRadius: 10, padding: "14px" }}>
+                <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 600 }}>📝 기타</div>
+                <div style={{ fontSize: 13, color: C.text, lineHeight: 1.6 }}>{s.notes || s.memo}</div>
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 예금 탭
+// ══════════════════════════════════════════════════════════
+function DepositsTab({ data, setData }) {
+  const [modal, setModal] = useState(null); // "add" | "edit"
+  const [selected, setSelected] = useState(null);
+  const [form, setForm] = useState({ name: "", amount: "", interest_rate: "", period_months: "", memo: "" });
+
+  const resetForm = () => setForm({ name: "", amount: "", interest_rate: "", period_months: "", memo: "" });
+
+  const add = () => {
+    if (!form.name || !form.amount || !form.interest_rate) return;
+    const d = { id: Date.now().toString(), name: form.name, amount: parseFloat(form.amount), interest_rate: parseFloat(form.interest_rate), period_months: form.period_months ? parseInt(form.period_months) : null, memo: form.memo };
+    const nd = { ...data, deposits: [...data.deposits, d] };
+    setData(nd); saveData(nd); setModal(null); resetForm();
+  };
+  const openEdit = (d) => {
+    setSelected(d);
+    setForm({ name: d.name, amount: String(d.amount), interest_rate: String(d.interest_rate), period_months: d.period_months ? String(d.period_months) : "", memo: d.memo || "" });
+    setModal("edit");
+  };
+  const editDeposit = () => {
+    if (!form.name || !form.amount || !form.interest_rate) return;
+    const updated = data.deposits.map((x) =>
+      x.id === selected.id
+        ? { ...x, name: form.name, amount: parseFloat(form.amount), interest_rate: parseFloat(form.interest_rate), period_months: form.period_months ? parseInt(form.period_months) : null, memo: form.memo }
+        : x
+    );
+    const nd = { ...data, deposits: updated };
+    setData(nd); saveData(nd); setModal(null);
+  };
+  const del = (id) => { const nd = { ...data, deposits: data.deposits.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const calcDepInterest = (d) => {
+    const pm = d.period_months || 12;
+    return d.amount * (d.interest_rate / 100) * (pm / 12);
+  };
+  const total = data.deposits.reduce((s, d) => s + d.amount, 0);
+  const interest = data.deposits.reduce((s, d) => s + calcDepInterest(d), 0);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>예금</h2>
+        <Btn onClick={() => { resetForm(); setModal("add"); }} variant="primary" size="sm">+ 예금 추가</Btn>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+        <StatBox label="예금 합계" value={fmt(total)} />
+        <StatBox label="총 이자 수익" value={fmt(interest)} sub="이율 × 기간 기준" color={C.green} />
+      </div>
+      {data.deposits.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>예금이 없습니다.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {data.deposits.map((d) => {
+            const pm = d.period_months || 12;
+            const depInt = calcDepInterest(d);
+            return (
+              <Card key={d.id} style={{ padding: "16px 20px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 15, color: C.text, marginBottom: 6 }}>{d.name}</div>
+                    <div style={{ display: "flex", gap: 20, fontSize: 13, flexWrap: "wrap" }}>
+                      <span style={{ color: C.textMuted }}>금액 <b style={{ color: C.text }}>{fmt(d.amount)}</b></span>
+                      <span style={{ color: C.textMuted }}>이자율 <b style={{ color: C.green }}>{d.interest_rate}%</b></span>
+                      <span style={{ color: C.textMuted }}>기간 <b style={{ color: C.text }}>{pm}개월{pm >= 12 ? ` (${(pm / 12).toFixed(1)}년)` : ""}</b></span>
+                      <span style={{ color: C.textMuted }}>이자 수익 <b style={{ color: C.green }}>{fmt(depInt)}</b></span>
+                      <span style={{ color: C.textMuted }}>만기 수령 <b style={{ color: C.green }}>{fmt(d.amount + depInt)}</b></span>
+                    </div>
+                    {d.memo && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>{d.memo}</div>}
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <Btn onClick={() => openEdit(d)} size="sm" variant="ghost">수정</Btn>
+                    <Btn onClick={() => del(d.id)} size="sm" variant="danger">삭제</Btn>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+      {(modal === "add" || modal === "edit") && (
+        <Modal title={modal === "edit" ? `수정 — ${selected?.name}` : "예금 추가"} onClose={() => setModal(null)}>
+          <Input label="항목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required placeholder="국민은행 정기예금" />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <Input label="금액 (원)" value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} type="number" required />
+            <Input label="이자율 (%, 연)" value={form.interest_rate} onChange={(v) => setForm({ ...form, interest_rate: v })} type="number" required placeholder="3.5" />
+            <Input label="기간 (개월)" value={form.period_months} onChange={(v) => setForm({ ...form, period_months: v })} type="number" placeholder="12 (미입력 시 12개월)" />
+          </div>
+          <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={modal === "edit" ? editDeposit : add} variant="primary">{modal === "edit" ? "저장" : "추가"}</Btn>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 부채 탭
+// ══════════════════════════════════════════════════════════
+function DebtsTab({ data, setData }) {
+  const [modal, setModal] = useState(null); // "add" | "edit"
+  const [selected, setSelected] = useState(null);
+  const [form, setForm] = useState({ name: "", amount: "", interest_rate: "", period_months: "", memo: "" });
+
+  const resetForm = () => setForm({ name: "", amount: "", interest_rate: "", period_months: "", memo: "" });
+
+  const add = () => {
+    if (!form.name || !form.amount || !form.interest_rate) return;
+    const d = { id: Date.now().toString(), ...form, amount: parseFloat(form.amount), interest_rate: parseFloat(form.interest_rate), period_months: form.period_months ? parseInt(form.period_months) : null };
+    const nd = { ...data, debts: [...data.debts, d] };
+    setData(nd); saveData(nd); setModal(null);
+    resetForm();
+  };
+  const openEdit = (d) => {
+    setSelected(d);
+    setForm({ name: d.name, amount: String(d.amount), interest_rate: String(d.interest_rate), period_months: d.period_months ? String(d.period_months) : "", memo: d.memo || "" });
+    setModal("edit");
+  };
+  const editDebt = () => {
+    if (!form.name || !form.amount || !form.interest_rate) return;
+    const updated = data.debts.map((x) =>
+      x.id === selected.id
+        ? { ...x, name: form.name, amount: parseFloat(form.amount), interest_rate: parseFloat(form.interest_rate), period_months: form.period_months ? parseInt(form.period_months) : null, memo: form.memo }
+        : x
+    );
+    const nd = { ...data, debts: updated };
+    setData(nd); saveData(nd); setModal(null);
+  };
+  const del = (id) => { const nd = { ...data, debts: data.debts.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const calcInterest = (d) => {
+    const pm = d.period_months || 12;
+    return d.amount * (d.interest_rate / 100) * (pm / 12);
+  };
+  const total = data.debts.reduce((s, d) => s + d.amount, 0);
+  const cost = data.debts.reduce((s, d) => s + calcInterest(d), 0);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>부채</h2>
+        <Btn onClick={() => { resetForm(); setModal("add"); }} variant="primary" size="sm">+ 부채 추가</Btn>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+        <StatBox label="부채 합계" value={fmt(total)} color={C.red} />
+        <StatBox label="총 이자 비용" value={fmt(cost)} color={C.red} sub="이율 × 기간 기준" />
+      </div>
+      {data.debts.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>부채가 없습니다.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {data.debts.map((d) => {
+            const pm = d.period_months || 12;
+            const interest = calcInterest(d);
+            return (
+              <Card key={d.id} style={{ padding: "16px 20px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 15, color: C.text, marginBottom: 6 }}>{d.name}</div>
+                    <div style={{ display: "flex", gap: 20, fontSize: 13, flexWrap: "wrap" }}>
+                      <span style={{ color: C.textMuted }}>금액 <b style={{ color: C.red }}>{fmt(d.amount)}</b></span>
+                      <span style={{ color: C.textMuted }}>이자율 <b style={{ color: C.red }}>{d.interest_rate}%</b></span>
+                      <span style={{ color: C.textMuted }}>기간 <b style={{ color: C.text }}>{pm}개월{pm >= 12 ? ` (${(pm / 12).toFixed(1)}년)` : ""}</b></span>
+                      <span style={{ color: C.textMuted }}>이자 비용 <b style={{ color: C.red }}>{fmt(interest)}</b></span>
+                      <span style={{ color: C.textMuted }}>총 상환액 <b style={{ color: C.red }}>{fmt(d.amount + interest)}</b></span>
+                    </div>
+                    {d.memo && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>{d.memo}</div>}
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <Btn onClick={() => openEdit(d)} size="sm" variant="ghost">수정</Btn>
+                    <Btn onClick={() => del(d.id)} size="sm" variant="danger">삭제</Btn>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+      {(modal === "add" || modal === "edit") && (
+        <Modal title={modal === "edit" ? `수정 — ${selected?.name}` : "부채 추가"} onClose={() => setModal(null)}>
+          <Input label="항목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required placeholder="주택담보대출" />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <Input label="금액 (원)" value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} type="number" required />
+            <Input label="이자율 (%, 연)" value={form.interest_rate} onChange={(v) => setForm({ ...form, interest_rate: v })} type="number" required placeholder="4.2" />
+            <Input label="기간 (개월)" value={form.period_months} onChange={(v) => setForm({ ...form, period_months: v })} type="number" placeholder="12 (미입력 시 12개월)" />
+          </div>
+          <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={modal === "edit" ? editDebt : add} variant="primary">{modal === "edit" ? "저장" : "추가"}</Btn>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 기타 자산 탭
+// ══════════════════════════════════════════════════════════
+const OTHER_CATS = ["부동산", "암호화폐", "채권/펀드", "현금", "귀금속", "기타"];
+function OthersTab({ data, setData }) {
+  const [modal, setModal] = useState(false);
+  const [form, setForm] = useState({ name: "", category: "기타", amount: "", memo: "" });
+
+  const add = () => {
+    if (!form.name || !form.amount) return;
+    const o = { id: Date.now().toString(), ...form, amount: parseFloat(form.amount) };
+    const nd = { ...data, others: [...data.others, o] };
+    setData(nd); saveData(nd); setModal(false);
+    setForm({ name: "", category: "기타", amount: "", memo: "" });
+  };
+  const del = (id) => { const nd = { ...data, others: data.others.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+  const total = data.others.reduce((s, o) => s + o.amount, 0);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>기타 자산</h2>
+        <Btn onClick={() => setModal(true)} variant="primary" size="sm">+ 자산 추가</Btn>
+      </div>
+      <StatBox label="기타 자산 합계" value={fmt(total)} style={{ marginBottom: 20 }} />
+      {data.others.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>기타 자산이 없습니다.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {data.others.map((o) => (
+            <Card key={o.id} style={{ padding: "16px 20px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 4 }}>
+                    <span style={{ fontWeight: 700, fontSize: 15, color: C.text }}>{o.name}</span>
+                    <Badge color={C.accent}>{o.category}</Badge>
+                  </div>
+                  <div style={{ fontSize: 14, color: C.text, fontWeight: 600 }}>{fmt(o.amount)}</div>
+                  {o.memo && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>{o.memo}</div>}
+                </div>
+                <Btn onClick={() => del(o.id)} size="sm" variant="danger">삭제</Btn>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+      {modal && (
+        <Modal title="기타 자산 추가" onClose={() => setModal(false)}>
+          <Input label="항목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required />
+          <div style={{ marginBottom: 16 }}>
+            <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>카테고리</label>
+            <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}
+              style={{ width: "100%", background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit" }}>
+              {OTHER_CATS.map((c) => <option key={c}>{c}</option>)}
+            </select>
+          </div>
+          <Input label="금액 (원)" value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} type="number" required />
+          <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(false)} variant="ghost">취소</Btn>
+            <Btn onClick={add} variant="primary">추가</Btn>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 금 자산 탭
+// ══════════════════════════════════════════════════════════
+function GoldTab({ data, setData }) {
+  const [modal, setModal] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [form, setForm] = useState({ name: "", quantity: "", buy_amount: "", current_value: "", weight: "", memo: "" });
+  const TAX_RATE = 0.099;
+
+  const resetForm = () => setForm({ name: "", quantity: "", buy_amount: "", current_value: "", weight: "", memo: "" });
+
+  const add = () => {
+    if (!form.name || !form.buy_amount) return;
+    const g = { id: Date.now().toString(), name: form.name, quantity: form.quantity ? parseFloat(form.quantity) : null, buy_amount: parseFloat(form.buy_amount), current_value: parseFloat(form.current_value) || parseFloat(form.buy_amount), weight: form.weight, memo: form.memo };
+    const nd = { ...data, gold_assets: [...data.gold_assets, g] };
+    setData(nd); saveData(nd); setModal(null); resetForm();
+  };
+
+  const updateValue = () => {
+    if (!selected) return;
+    const updated = data.gold_assets.map((g) => g.id === selected.id ? { ...g, quantity: form.quantity ? parseFloat(form.quantity) : g.quantity, current_value: parseFloat(form.current_value) || g.current_value, memo: form.memo } : g);
+    const nd = { ...data, gold_assets: updated };
+    setData(nd); saveData(nd); setModal(null);
+  };
+
+  const del = (id) => { const nd = { ...data, gold_assets: data.gold_assets.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const { totalBuy, totalValue, afterTax, profit, rate } = calcGoldStats(data.gold_assets);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>금 자산</h2>
+        <Btn onClick={() => { resetForm(); setModal("add"); }} variant="primary" size="sm">+ 금 자산 추가</Btn>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10, marginBottom: 20 }}>
+        <StatBox label="매입 합계" value={fmt(totalBuy)} />
+        <StatBox label="현재 평가" value={fmt(totalValue)} />
+        <StatBox label="세후 가치 (9.9%)" value={fmt(afterTax)} color={C.yellow} />
+        <StatBox label="세후 손익" value={fmt(profit)} sub={pct(rate)} color={profit >= 0 ? C.green : C.red} />
+      </div>
+      <div style={{ background: C.yellow + "18", border: `1px solid ${C.yellow}44`, borderRadius: 10, padding: "10px 14px", marginBottom: 16, fontSize: 12, color: C.yellow }}>
+        ℹ️ 금 매도 시 9.9% 세금이 부과됩니다. 세후 가치는 현재 평가액에서 9.9%를 공제한 금액입니다.
+      </div>
+      {data.gold_assets.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>금 자산이 없습니다. 추가해주세요.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {data.gold_assets.map((g) => {
+            const gAfterTax = g.current_value * (1 - TAX_RATE);
+            const gProfit = gAfterTax - g.buy_amount;
+            const gRate = g.buy_amount ? (gProfit / g.buy_amount) * 100 : 0;
+            return (
+              <Card key={g.id} style={{ padding: "16px 20px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 8 }}>
+                      <span style={{ fontWeight: 700, fontSize: 15, color: C.text }}>{g.name}</span>
+                      {g.weight && <Badge color={C.yellow}>{g.weight}</Badge>}
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(5, auto)", gap: "4px 20px", fontSize: 13 }}>
+                      <span style={{ color: C.textMuted }}>수량</span>
+                      <span style={{ color: C.textMuted }}>매입금액</span>
+                      <span style={{ color: C.textMuted }}>현재평가</span>
+                      <span style={{ color: C.textMuted }}>세후가치</span>
+                      <span style={{ color: C.textMuted }}>세후손익</span>
+                      <span style={{ color: C.text }}>{g.quantity ? g.quantity.toLocaleString() : "-"}</span>
+                      <span style={{ color: C.text }}>{fmt(g.buy_amount)}</span>
+                      <span style={{ color: C.text }}>{fmt(g.current_value)}</span>
+                      <span style={{ color: C.yellow }}>{fmt(gAfterTax)}</span>
+                      <AmountText value={gProfit} />
+                    </div>
+                    {g.memo && <div style={{ marginTop: 6, fontSize: 12, color: C.textMuted }}>{g.memo}</div>}
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginLeft: 16 }}>
+                    <Btn onClick={() => { setSelected(g); setForm({ ...form, quantity: g.quantity ? String(g.quantity) : "", current_value: String(g.current_value), memo: g.memo || "" }); setModal("edit"); }} size="sm" variant="ghost">수정</Btn>
+                    <Btn onClick={() => del(g.id)} size="sm" variant="danger">삭제</Btn>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+      {modal === "add" && (
+        <Modal title="금 자산 추가" onClose={() => setModal(null)}>
+          <Input label="항목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required placeholder="순금 1돈" />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <Input label="수량" value={form.quantity} onChange={(v) => setForm({ ...form, quantity: v })} type="number" placeholder="예: 10" />
+            <Input label="매입 금액 (원)" value={form.buy_amount} onChange={(v) => setForm({ ...form, buy_amount: v })} type="number" required />
+            <Input label="현재 평가액 (원)" value={form.current_value} onChange={(v) => setForm({ ...form, current_value: v })} type="number" placeholder="미입력 시 매입금액과 동일" />
+          </div>
+          <Input label="수량/중량 (선택)" value={form.weight} onChange={(v) => setForm({ ...form, weight: v })} placeholder="예: 1돈, 10g, 1oz" />
+          <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={add} variant="primary">추가</Btn>
+          </div>
+        </Modal>
+      )}
+      {modal === "edit" && selected && (
+        <Modal title={`수정 — ${selected.name}`} onClose={() => setModal(null)}>
+          <Input label="수량" value={form.quantity} onChange={(v) => setForm({ ...form, quantity: v })} type="number" />
+          <Input label="현재 평가액 (원)" value={form.current_value} onChange={(v) => setForm({ ...form, current_value: v })} type="number" />
+          <Input label="메모" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={updateValue} variant="primary">저장</Btn>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 투자 감정일지 탭
+// ══════════════════════════════════════════════════════════
+const MOODS = [
+  { id: "great", emoji: "🤩", label: "최고" },
+  { id: "good", emoji: "😊", label: "좋음" },
+  { id: "neutral", emoji: "😐", label: "보통" },
+  { id: "bad", emoji: "😟", label: "나쁨" },
+  { id: "terrible", emoji: "😱", label: "최악" },
+];
+
+function DiaryTab({ data, setData }) {
+  const [form, setForm] = useState({ date: today(), mood: "neutral", content: "" });
+
+  const add = () => {
+    if (!form.content.trim()) return;
+    const entry = { id: Date.now().toString(), date: form.date, mood: form.mood, content: form.content };
+    const nd = { ...data, diary_entries: [entry, ...data.diary_entries] };
+    setData(nd); saveData(nd);
+    setForm({ date: today(), mood: "neutral", content: "" });
+  };
+
+  const del = (id) => { const nd = { ...data, diary_entries: data.diary_entries.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const moodEmoji = (m) => MOODS.find((x) => x.id === m)?.emoji || "😐";
+
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 20px", fontSize: 18, color: C.text }}>투자 감정일지</h2>
+      <Card style={{ marginBottom: 24 }}>
+        <div style={{ display: "flex", gap: 12, marginBottom: 12 }}>
+          <div style={{ flex: "0 0 auto" }}>
+            <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>날짜</label>
+            <input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })}
+              style={{ background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit" }} />
+          </div>
+          <div style={{ flex: 1 }}>
+            <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>기분</label>
+            <div style={{ display: "flex", gap: 6 }}>
+              {MOODS.map((m) => (
+                <button key={m.id} onClick={() => setForm({ ...form, mood: m.id })}
+                  style={{ padding: "6px 12px", borderRadius: 8, cursor: "pointer", fontSize: 16, border: form.mood === m.id ? `2px solid ${C.accent}` : `1px solid ${C.border}`, background: form.mood === m.id ? C.accent + "22" : C.bgInput }}
+                  title={m.label}>
+                  {m.emoji}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <Textarea label="오늘의 투자 생각/감정" value={form.content} onChange={(v) => setForm({ ...form, content: v })} placeholder="오늘의 투자 심리, 시장 관찰, 반성 등을 기록하세요..." rows={3} />
+        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <Btn onClick={add} variant="primary" size="sm">기록 저장</Btn>
+        </div>
+      </Card>
+      {data.diary_entries.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>기록이 없습니다. 오늘의 투자 감정을 기록해보세요.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {data.diary_entries.map((e) => (
+            <Card key={e.id} style={{ padding: "14px 18px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                <div style={{ flex: 1 }}>
+                  <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 8 }}>
+                    <span style={{ fontSize: 20 }}>{moodEmoji(e.mood)}</span>
+                    <Badge color={C.textMuted}>{e.date}</Badge>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 13, color: C.text, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{e.content}</p>
+                </div>
+                <Btn onClick={() => del(e.id)} size="sm" variant="danger" style={{ marginLeft: 12 }}>삭제</Btn>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 지출 예정 탭
+// ══════════════════════════════════════════════════════════
+function SpendingPlanTab({ data, setData }) {
+  const [modal, setModal] = useState(false);
+  const [form, setForm] = useState({ date: today(), amount: "", reason: "", memo: "" });
+
+  const add = () => {
+    if (!form.amount || !form.reason) return;
+    const s = { id: Date.now().toString(), date: form.date, amount: parseFloat(form.amount), reason: form.reason, memo: form.memo };
+    const nd = { ...data, spending_plans: [...data.spending_plans, s] };
+    setData(nd); saveData(nd); setModal(false);
+    setForm({ date: today(), amount: "", reason: "", memo: "" });
+  };
+  const del = (id) => { const nd = { ...data, spending_plans: data.spending_plans.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const total = data.spending_plans.reduce((s, p) => s + p.amount, 0);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>지출 예정</h2>
+        <Btn onClick={() => setModal(true)} variant="primary" size="sm">+ 지출 추가</Btn>
+      </div>
+      <StatBox label="지출 예정 합계" value={fmt(total)} color={C.red} />
+      <div style={{ height: 16 }} />
+      {data.spending_plans.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>지출 예정 내역이 없습니다.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {[...data.spending_plans].sort((a, b) => a.date.localeCompare(b.date)).map((p) => (
+            <Card key={p.id} style={{ padding: "14px 18px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 6 }}>
+                    <span style={{ fontWeight: 700, fontSize: 14, color: C.text }}>{p.reason}</span>
+                    <Badge color={C.textMuted}>{p.date}</Badge>
+                  </div>
+                  <div style={{ fontSize: 15, fontWeight: 600, color: C.red }}>{fmt(p.amount)}</div>
+                  {p.memo && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>{p.memo}</div>}
+                </div>
+                <Btn onClick={() => del(p.id)} size="sm" variant="danger">삭제</Btn>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+      {modal && (
+        <Modal title="지출 예정 추가" onClose={() => setModal(false)}>
+          <Input label="예정일" value={form.date} onChange={(v) => setForm({ ...form, date: v })} type="date" />
+          <Input label="금액 (원)" value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} type="number" required placeholder="500000" />
+          <Input label="지출 사유" value={form.reason} onChange={(v) => setForm({ ...form, reason: v })} required placeholder="예: 자동차 보험료 납부" />
+          <Textarea label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} placeholder="추가 참고 사항" rows={2} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(false)} variant="ghost">취소</Btn>
+            <Btn onClick={add} variant="primary">추가</Btn>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 기술적 분석 스캐너 탭
+// ══════════════════════════════════════════════════════════
+function ScannerTab({ data, setData }) {
+  const [ticker, setTicker] = useState("");
+  const [scanResult, setScanResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [batchResults, setBatchResults] = useState([]);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [watchInput, setWatchInput] = useState("");
+  const [activeView, setActiveView] = useState("single"); // single | batch | watchlist
+
+  const DISCLAIMER = "⚠️ 이 분석은 과거 데이터 기반의 기술적 신호입니다. 미래 수익을 보장하지 않으며, 투자 결정의 최종 책임은 본인에게 있습니다.";
+
+  const analyzeSingle = async () => {
+    if (!ticker.trim()) return;
+    setLoading(true); setScanResult(null);
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1000,
+          tools: [{ type: "web_search_20250305", name: "web_search" }],
+          messages: [{
+            role: "user",
+            content: `야후 파이낸스에서 ${ticker} 종목의 다음 기술적 지표를 검색하여 아래 JSON 형식으로만 답해줘. 다른 텍스트 없이 JSON만:
+
+{
+  "name": "종목명",
+  "price": 현재가(숫자),
+  "high_52w": 52주최고가(숫자),
+  "pct_from_high": 52주고가대비현재가비율(숫자, 예: -5.2),
+  "rsi_14": RSI14일값(숫자),
+  "macd_signal": "golden_cross" 또는 "above_signal" 또는 "below_signal",
+  "trend_daily": "up" 또는 "down" 또는 "neutral",
+  "trend_weekly": "up" 또는 "down" 또는 "neutral",
+  "trend_monthly": "up" 또는 "down" 또는 "neutral",
+  "summary": "3줄 이내 간단 기술적 분석 요약"
+}
+
+데이터를 찾을 수 없으면 null 값으로 채워줘.`,
+          }],
+        }),
+      });
+      const d = await res.json();
+      const text = d.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+      const clean = text.replace(/```json|```/g, "").trim();
+      const result = JSON.parse(clean);
+      result.ticker = ticker;
+
+      // 점수 계산
+      let score = 0;
+      const signals = [];
+      if (result.pct_from_high != null && result.pct_from_high >= -3) { score++; signals.push(result.pct_from_high >= -0.1 ? "🏆 52주 신고가 돌파" : "📍 52주 신고가 근접 (-3% 이내)"); }
+      if (result.rsi_14 != null) {
+        if (result.rsi_14 > 70) signals.push(`⚠️ RSI 과매수 (${result.rsi_14.toFixed(1)})`);
+        else if (result.rsi_14 > 50) { score++; signals.push(`📈 RSI 상승세 (${result.rsi_14.toFixed(1)})`); }
+        else if (result.rsi_14 < 30) { score++; signals.push(`🔻 RSI 과매도 (${result.rsi_14.toFixed(1)}) — 반등 가능`); }
+        else signals.push(`📊 RSI 중립 (${result.rsi_14.toFixed(1)})`);
+      }
+      if (result.macd_signal === "golden_cross") { score += 2; signals.push("⚡ MACD 골든크로스 발생!"); }
+      else if (result.macd_signal === "above_signal") { score++; signals.push("📈 MACD 신호선 위 (상승 우세)"); }
+      else signals.push("▼ MACD 신호선 아래");
+      if (result.trend_daily === "up") { score++; signals.push("✅ 일봉 상승 추세"); }
+      else if (result.trend_daily === "down") signals.push("🔻 일봉 하락 추세");
+      if (result.trend_weekly === "up") { score++; signals.push("✅ 주봉 상승 추세"); }
+      else if (result.trend_weekly === "down") signals.push("🔻 주봉 하락 추세");
+      if (result.trend_monthly === "up") { score++; signals.push("✅ 월봉 상승 추세"); }
+      else if (result.trend_monthly === "down") signals.push("🔻 월봉 하락 추세");
+
+      result.score = score;
+      result.signals = signals;
+      result.all_uptrend = result.trend_daily === "up" && result.trend_weekly === "up" && result.trend_monthly === "up";
+      setScanResult(result);
+    } catch (e) {
+      setScanResult({ error: "분석 실패: " + e.message });
+    }
+    setLoading(false);
+  };
+
+  const runBatchScan = async () => {
+    const tickers = [
+      ...data.held_stocks.filter((s) => s.ticker).map((s) => ({ name: s.name, ticker: s.ticker })),
+      ...data.watchlist.map((w) => ({ name: w.name, ticker: w.ticker })),
+    ];
+    if (tickers.length === 0) return;
+    setBatchLoading(true); setBatchResults([]);
+    for (const { name, ticker } of tickers) {
+      setTicker(ticker);
+      // 개별 분석 - 간단화된 버전
+      try {
+        const res = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-sonnet-4-20250514",
+            max_tokens: 600,
+            tools: [{ type: "web_search_20250305", name: "web_search" }],
+            messages: [{
+              role: "user",
+              content: `${ticker} 기술적 분석 JSON만 답해줘:
+{"name":"종목명","price":현재가,"pct_from_high":52주고가대비%,"rsi_14":RSI값,"macd_signal":"golden_cross/above_signal/below_signal","trend_daily":"up/down/neutral","trend_weekly":"up/down/neutral","trend_monthly":"up/down/neutral"}`,
+            }],
+          }),
+        });
+        const d = await res.json();
+        const text = d.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+        const r = JSON.parse(text.replace(/```json|```/g, "").trim());
+        let score = 0;
+        if (r.pct_from_high >= -3) score++;
+        if (r.rsi_14 > 50 && r.rsi_14 <= 70) score++;
+        if (r.rsi_14 < 30) score++;
+        if (r.macd_signal === "golden_cross") score += 2;
+        else if (r.macd_signal === "above_signal") score++;
+        if (r.trend_daily === "up") score++;
+        if (r.trend_weekly === "up") score++;
+        if (r.trend_monthly === "up") score++;
+        r.ticker = ticker; r.score = score;
+        r.all_uptrend = r.trend_daily === "up" && r.trend_weekly === "up" && r.trend_monthly === "up";
+        setBatchResults((prev) => [...prev, r]);
+      } catch {}
+    }
+    setBatchLoading(false);
+  };
+
+  const addToWatchlist = () => {
+    if (!watchInput.trim()) return;
+    const parts = watchInput.split("/");
+    const wTicker = parts[0].trim();
+    const wName = parts[1]?.trim() || wTicker;
+    const nd = { ...data, watchlist: [...data.watchlist, { id: Date.now().toString(), name: wName, ticker: wTicker }] };
+    setData(nd); saveData(nd); setWatchInput("");
+  };
+  const delFromWatchlist = (id) => { const nd = { ...data, watchlist: data.watchlist.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const trendIcon = (t) => t === "up" ? <span style={{ color: C.green }}>⬆</span> : t === "down" ? <span style={{ color: C.red }}>⬇</span> : <span style={{ color: C.textMuted }}>→</span>;
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>기술적 분석 스캐너</h2>
+      </div>
+
+      {/* 면책 고지 */}
+      <div style={{ background: C.yellow + "18", border: `1px solid ${C.yellow}44`, borderRadius: 10, padding: "12px 16px", marginBottom: 20, fontSize: 12, color: C.yellow }}>
+        {DISCLAIMER}
+      </div>
+
+      {/* 서브탭 */}
+      <div style={{ display: "flex", gap: 8, marginBottom: 20 }}>
+        {[["single", "🔍 단일 종목 분석"], ["batch", "📡 일괄 스캔"], ["watchlist", "⭐ 관심종목 관리"]].map(([id, label]) => (
+          <Btn key={id} onClick={() => setActiveView(id)} variant={activeView === id ? "primary" : "ghost"} size="sm">{label}</Btn>
+        ))}
+      </div>
+
+      {/* 단일 종목 분석 */}
+      {activeView === "single" && (
+        <div>
+          <Card style={{ marginBottom: 20 }}>
+            <div style={{ display: "flex", gap: 10 }}>
+              <input value={ticker} onChange={(e) => setTicker(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && analyzeSingle()}
+                placeholder="티커 입력 (예: 005930.KS / AAPL / TSLA)"
+                style={{ flex: 1, background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none" }} />
+              <Btn onClick={analyzeSingle} variant="primary" disabled={loading}>{loading ? "분석 중..." : "분석"}</Btn>
+            </div>
+          </Card>
+
+          {scanResult && !scanResult.error && (
+            <Card>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 20 }}>
+                <div>
+                  <h3 style={{ margin: "0 0 4px", fontSize: 18, color: C.text }}>{scanResult.name}</h3>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <Badge color={C.accent}>{scanResult.ticker}</Badge>
+                    {scanResult.all_uptrend && <Badge color={C.green}>🎯 멀티TF 상승정렬</Badge>}
+                    {scanResult.macd_signal === "golden_cross" && <Badge color={C.yellow}>⚡ 골든크로스</Badge>}
+                  </div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 22, fontWeight: 700, color: C.text }}>{fmt(scanResult.price)}</div>
+                  <div style={{ fontSize: 13, color: scanResult.pct_from_high >= -3 ? C.green : C.textMuted }}>
+                    52주 고가 대비 {scanResult.pct_from_high >= 0 ? "+" : ""}{scanResult.pct_from_high?.toFixed(1)}%
+                  </div>
+                </div>
+              </div>
+
+              {/* 점수 */}
+              <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 20, background: C.bgInput, borderRadius: 10, padding: "12px 16px" }}>
+                <div style={{ fontSize: 28, fontWeight: 800, color: scanResult.score >= 5 ? C.green : scanResult.score >= 3 ? C.yellow : C.red }}>{scanResult.score}</div>
+                <div>
+                  <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 4 }}>신호 점수 / 7점</div>
+                  <div style={{ display: "flex", gap: 3 }}>
+                    {Array.from({ length: 7 }).map((_, i) => (
+                      <div key={i} style={{ width: 20, height: 6, borderRadius: 3, background: i < scanResult.score ? (scanResult.score >= 5 ? C.green : scanResult.score >= 3 ? C.yellow : C.red) : C.border }} />
+                    ))}
+                  </div>
+                </div>
+                <div style={{ marginLeft: "auto", display: "flex", gap: 16, fontSize: 13 }}>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ color: C.textMuted, fontSize: 11, marginBottom: 2 }}>RSI</div>
+                    <div style={{ fontWeight: 700, color: scanResult.rsi_14 > 70 ? C.red : scanResult.rsi_14 > 50 ? C.green : C.text }}>{scanResult.rsi_14?.toFixed(1)}</div>
+                  </div>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ color: C.textMuted, fontSize: 11, marginBottom: 2 }}>월봉</div>
+                    <div>{trendIcon(scanResult.trend_monthly)}</div>
+                  </div>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ color: C.textMuted, fontSize: 11, marginBottom: 2 }}>주봉</div>
+                    <div>{trendIcon(scanResult.trend_weekly)}</div>
+                  </div>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ color: C.textMuted, fontSize: 11, marginBottom: 2 }}>일봉</div>
+                    <div>{trendIcon(scanResult.trend_daily)}</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 신호 목록 */}
+              <div style={{ marginBottom: 16 }}>
+                <div style={{ fontSize: 12, color: C.textMuted, fontWeight: 600, marginBottom: 10 }}>신호 목록</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {scanResult.signals?.map((sig, i) => (
+                    <div key={i} style={{ fontSize: 13, color: C.text, background: C.bgInput, borderRadius: 6, padding: "8px 12px" }}>{sig}</div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 요약 */}
+              {scanResult.summary && (
+                <div style={{ background: C.accent + "18", border: `1px solid ${C.accent}44`, borderRadius: 10, padding: "12px 16px", fontSize: 13, color: C.text, lineHeight: 1.6 }}>
+                  <b style={{ color: C.accent }}>분석 요약</b><br />{scanResult.summary}
+                </div>
+              )}
+            </Card>
+          )}
+          {scanResult?.error && <Card><p style={{ color: C.red }}>{scanResult.error}</p></Card>}
+        </div>
+      )}
+
+      {/* 일괄 스캔 */}
+      {activeView === "batch" && (
+        <div>
+          <Card style={{ marginBottom: 16 }}>
+            <p style={{ color: C.textMuted, fontSize: 13, margin: "0 0 12px" }}>
+              보유 주식 ({data.held_stocks.filter((s) => s.ticker).length}개) + 관심종목 ({data.watchlist.length}개)을 일괄 스캔합니다.
+            </p>
+            <Btn onClick={runBatchScan} variant="primary" disabled={batchLoading}>
+              {batchLoading ? `스캔 중... (${batchResults.length}개 완료)` : "📡 일괄 스캔 시작"}
+            </Btn>
+          </Card>
+
+          {batchResults.length > 0 && (
+            <Card>
+              <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 12 }}>
+                {batchResults.filter((r) => r.all_uptrend).length}개 멀티TF 상승 |
+                {batchResults.filter((r) => r.pct_from_high >= -3).length}개 신고가 근접 |
+                {batchResults.filter((r) => r.macd_signal === "golden_cross").length}개 골든크로스
+              </div>
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                  <thead>
+                    <tr style={{ borderBottom: `1px solid ${C.border}` }}>
+                      {["종목", "티커", "현재가", "RSI", "MACD", "월", "주", "일", "52주高", "점수"].map((h) => (
+                        <th key={h} style={{ padding: "8px 12px", color: C.textMuted, fontWeight: 600, textAlign: "left", whiteSpace: "nowrap" }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...batchResults].sort((a, b) => b.score - a.score).map((r, i) => (
+                      <tr key={i} style={{ borderBottom: `1px solid ${C.border}30`, background: r.all_uptrend ? C.green + "08" : "transparent" }}>
+                        <td style={{ padding: "10px 12px", color: C.text, fontWeight: 600 }}>{r.name || r.ticker}</td>
+                        <td style={{ padding: "10px 12px" }}><Badge color={C.accent}>{r.ticker}</Badge></td>
+                        <td style={{ padding: "10px 12px", color: C.text }}>{fmtRaw(r.price)}</td>
+                        <td style={{ padding: "10px 12px", color: r.rsi_14 > 70 ? C.red : r.rsi_14 > 50 ? C.green : C.text }}>{r.rsi_14?.toFixed(1)}</td>
+                        <td style={{ padding: "10px 12px", color: r.macd_signal === "golden_cross" ? C.yellow : r.macd_signal === "above_signal" ? C.green : C.red }}>
+                          {r.macd_signal === "golden_cross" ? "GX!" : r.macd_signal === "above_signal" ? "▲" : "▼"}
+                        </td>
+                        <td style={{ padding: "10px 12px" }}>{trendIcon(r.trend_monthly)}</td>
+                        <td style={{ padding: "10px 12px" }}>{trendIcon(r.trend_weekly)}</td>
+                        <td style={{ padding: "10px 12px" }}>{trendIcon(r.trend_daily)}</td>
+                        <td style={{ padding: "10px 12px", color: r.pct_from_high >= -3 ? C.green : C.textMuted }}>{r.pct_from_high >= 0 ? "+" : ""}{r.pct_from_high?.toFixed(1)}%</td>
+                        <td style={{ padding: "10px 12px" }}>
+                          <div style={{ display: "flex", gap: 2 }}>
+                            {Array.from({ length: 7 }).map((_, j) => (
+                              <div key={j} style={{ width: 8, height: 8, borderRadius: 2, background: j < r.score ? (r.score >= 5 ? C.green : r.score >= 3 ? C.yellow : C.red) : C.border }} />
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {/* 관심종목 관리 */}
+      {activeView === "watchlist" && (
+        <div>
+          <Card style={{ marginBottom: 16 }}>
+            <div style={{ display: "flex", gap: 10 }}>
+              <input value={watchInput} onChange={(e) => setWatchInput(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addToWatchlist()}
+                placeholder="티커/종목명 (예: AAPL/Apple 또는 005930.KS/삼성전자)"
+                style={{ flex: 1, background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none" }} />
+              <Btn onClick={addToWatchlist} variant="primary">추가</Btn>
+            </div>
+          </Card>
+          {data.watchlist.length === 0 ? (
+            <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>관심종목이 없습니다.</p></Card>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {data.watchlist.map((w) => (
+                <Card key={w.id} style={{ padding: "12px 16px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                      <span style={{ fontWeight: 600, color: C.text }}>{w.name}</span>
+                      <Badge color={C.accent}>{w.ticker}</Badge>
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <Btn onClick={() => { setTicker(w.ticker); setActiveView("single"); }} size="sm" variant="ghost">분석</Btn>
+                      <Btn onClick={() => delFromWatchlist(w.id)} size="sm" variant="danger">삭제</Btn>
+                    </div>
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 메인 앱
+// ══════════════════════════════════════════════════════════
+function App() {
+  const [data, setData] = useState(loadData);
+  const [activeTab, setActiveTab] = useState("dashboard");
+  const [apiKey, setApiKey] = useState(getApiKey);
+  const [showKeyModal, setShowKeyModal] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+
+  const saveKey = () => {
+    localStorage.setItem(API_KEY_STORAGE, keyInput);
+    setApiKey(keyInput);
+    setShowKeyModal(false);
+  };
+
+  const hasKey = !!apiKey;
+
+  return (
+    <div style={{ minHeight: "100vh", background: C.bg, fontFamily: "'Pretendard', 'Noto Sans KR', -apple-system, sans-serif", color: C.text }}>
+      {/* API 키 설정 모달 */}
+      {showKeyModal && (
+        <Modal title="🔑 Anthropic API 키 설정" onClose={() => setShowKeyModal(false)}>
+          <p style={{ color: C.textMuted, fontSize: 13, marginBottom: 16 }}>
+            주가 조회 및 기술 분석 기능에 Anthropic API 키가 필요합니다.<br />
+            키는 브라우저 localStorage에만 저장되며 외부로 전송되지 않습니다.
+          </p>
+          <Input
+            label="API Key"
+            value={keyInput}
+            onChange={setKeyInput}
+            placeholder="sk-ant-..."
+          />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+            <Btn onClick={() => setShowKeyModal(false)} variant="ghost">취소</Btn>
+            <Btn onClick={saveKey} variant="primary" disabled={!keyInput.startsWith("sk-")}>저장</Btn>
+          </div>
+        </Modal>
+      )}
+
+      {/* 헤더 */}
+      <div style={{ borderBottom: `1px solid ${C.border}`, padding: "0 32px", position: "sticky", top: 0, background: C.bg, zIndex: 50 }}>
+        <div style={{ maxWidth: 1200, margin: "0 auto", display: "flex", alignItems: "center", gap: 32, height: 60 }}>
+          <div style={{ fontWeight: 800, fontSize: 16, color: C.accent, letterSpacing: "-0.02em" }}>💼 자산 관리</div>
+          <div style={{ display: "flex", gap: 4, overflowX: "auto", flex: 1 }}>
+            {TABS.map((t) => (
+              <button key={t.id} onClick={() => setActiveTab(t.id)}
+                style={{
+                  background: "none", border: "none", cursor: "pointer", padding: "0 14px", height: 60,
+                  fontFamily: "inherit", fontSize: 13, fontWeight: activeTab === t.id ? 700 : 400,
+                  color: activeTab === t.id ? C.accent : C.textMuted,
+                  borderBottom: activeTab === t.id ? `2px solid ${C.accent}` : "2px solid transparent",
+                  whiteSpace: "nowrap", transition: "all 0.15s",
+                }}>
+                {t.label}
+              </button>
+            ))}
+          </div>
+          {/* API 키 상태 버튼 */}
+          <button
+            onClick={() => { setKeyInput(apiKey); setShowKeyModal(true); }}
+            title={hasKey ? "API 키 설정됨 (클릭하여 변경)" : "API 키 미설정 (클릭하여 입력)"}
+            style={{
+              background: hasKey ? C.green + "22" : C.red + "22",
+              border: `1px solid ${hasKey ? C.green : C.red}44`,
+              borderRadius: 8, padding: "6px 12px", cursor: "pointer",
+              color: hasKey ? C.green : C.red, fontSize: 12, fontWeight: 600,
+              fontFamily: "inherit", whiteSpace: "nowrap",
+            }}>
+            {hasKey ? "🔑 API 연결됨" : "🔑 API 키 설정"}
+          </button>
+        </div>
+      </div>
+
+      {/* 본문 */}
+      <div style={{ maxWidth: 1200, margin: "0 auto", padding: "32px" }}>
+        {activeTab === "dashboard" && <DashboardTab data={data} setData={setData} />}
+        {activeTab === "held" && <HeldStocksTab data={data} setData={setData} />}
+        {activeTab === "sold" && <SoldStocksTab data={data} setData={setData} />}
+        {activeTab === "gold" && <GoldTab data={data} setData={setData} />}
+        {activeTab === "deposits" && <DepositsTab data={data} setData={setData} />}
+        {activeTab === "debts" && <DebtsTab data={data} setData={setData} />}
+        {activeTab === "others" && <OthersTab data={data} setData={setData} />}
+        {activeTab === "diary" && <DiaryTab data={data} setData={setData} />}
+        {activeTab === "spending" && <SpendingPlanTab data={data} setData={setData} />}
+        {activeTab === "scanner" && <ScannerTab data={data} setData={setData} />}
+      </div>
+    </div>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(React.createElement(App));
+
+  </script>
+</body>
+</html>
