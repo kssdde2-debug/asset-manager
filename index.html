@@ -52,6 +52,7 @@ const INITIAL_DATA = {
   diary_entries: [],
   spending_plans: [],
   investment_principles: "",
+  study_notes: [],
 };
 
 function loadData() {
@@ -388,6 +389,7 @@ const TABS = [
   { id: "others", label: "🗂 기타 자산" },
   { id: "diary", label: "📝 감정일지" },
   { id: "spending", label: "💸 지출예정" },
+  { id: "study", label: "📚 주식 공부" },
   { id: "scanner", label: "🔭 기술 분석" },
 ];
 
@@ -893,6 +895,15 @@ function SoldStocksTab({ data, setData }) {
 
   const del = (id) => { const nd = { ...data, sold_stocks: data.sold_stocks.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
 
+  const openEdit = (s) => { setSelected(s); setForm({ name: s.name, ticker: s.ticker || "", quantity: String(s.quantity), buy_price: String(s.buy_price), sell_price: String(s.sell_price), sell_date: s.sell_date, memo: s.memo || "", sell_reason: s.sell_reason || "", lesson: s.lesson || "", notes: s.notes || "" }); setModal("edit"); };
+  const editSold = () => {
+    const updated = data.sold_stocks.map((x) =>
+      x.id === selected.id ? { ...x, name: form.name, ticker: form.ticker, quantity: parseFloat(form.quantity), buy_price: parseFloat(form.buy_price), sell_price: parseFloat(form.sell_price), sell_date: form.sell_date, memo: form.memo, sell_reason: form.sell_reason, lesson: form.lesson, notes: form.notes } : x
+    );
+    const nd = { ...data, sold_stocks: updated };
+    setData(nd); saveData(nd); setModal(null);
+  };
+
   const { totalBuy, totalSell, profit, rate } = calcSoldStats(data.sold_stocks);
 
   return (
@@ -950,6 +961,7 @@ function SoldStocksTab({ data, setData }) {
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, marginLeft: 12 }}>
                     <Btn onClick={() => { setSelected(s); setModal("detail"); }} size="sm" variant="ghost">상세</Btn>
+                    <Btn onClick={() => openEdit(s)} size="sm" variant="ghost">수정</Btn>
                     <Btn onClick={() => del(s.id)} size="sm" variant="danger">삭제</Btn>
                   </div>
                 </div>
@@ -975,6 +987,26 @@ function SoldStocksTab({ data, setData }) {
           <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
             <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
             <Btn onClick={add} variant="primary">추가</Btn>
+          </div>
+        </Modal>
+      )}
+      {modal === "edit" && selected && (
+        <Modal title={`수정 — ${selected.name}`} onClose={() => setModal(null)}>
+          <Input label="종목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required />
+          <Input label="티커 (선택)" value={form.ticker} onChange={(v) => setForm({ ...form, ticker: v })} />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <Input label="수량" value={form.quantity} onChange={(v) => setForm({ ...form, quantity: v })} type="number" required />
+            <Input label="매입 단가 (원)" value={form.buy_price} onChange={(v) => setForm({ ...form, buy_price: v })} type="number" required />
+            <Input label="매도 단가 (원)" value={form.sell_price} onChange={(v) => setForm({ ...form, sell_price: v })} type="number" required />
+          </div>
+          <Input label="매도일" value={form.sell_date} onChange={(v) => setForm({ ...form, sell_date: v })} type="date" />
+          <Textarea label="📌 판매 이유" value={form.sell_reason} onChange={(v) => setForm({ ...form, sell_reason: v })} rows={2} />
+          <Textarea label="📖 배운 내용" value={form.lesson} onChange={(v) => setForm({ ...form, lesson: v })} rows={2} />
+          <Textarea label="📝 기타 기재란" value={form.notes} onChange={(v) => setForm({ ...form, notes: v })} rows={2} />
+          <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={editSold} variant="primary">저장</Btn>
           </div>
         </Modal>
       )}
@@ -1221,15 +1253,26 @@ function DebtsTab({ data, setData }) {
 // ══════════════════════════════════════════════════════════
 const OTHER_CATS = ["부동산", "암호화폐", "채권/펀드", "현금", "귀금속", "기타"];
 function OthersTab({ data, setData }) {
-  const [modal, setModal] = useState(false);
+  const [modal, setModal] = useState(null);
+  const [selected, setSelected] = useState(null);
   const [form, setForm] = useState({ name: "", category: "기타", amount: "", memo: "" });
+
+  const resetForm = () => setForm({ name: "", category: "기타", amount: "", memo: "" });
 
   const add = () => {
     if (!form.name || !form.amount) return;
     const o = { id: Date.now().toString(), ...form, amount: parseFloat(form.amount) };
     const nd = { ...data, others: [...data.others, o] };
-    setData(nd); saveData(nd); setModal(false);
-    setForm({ name: "", category: "기타", amount: "", memo: "" });
+    setData(nd); saveData(nd); setModal(null); resetForm();
+  };
+  const openEdit = (o) => { setSelected(o); setForm({ name: o.name, category: o.category, amount: String(o.amount), memo: o.memo || "" }); setModal("edit"); };
+  const editOther = () => {
+    if (!form.name || !form.amount) return;
+    const updated = data.others.map((x) =>
+      x.id === selected.id ? { ...x, name: form.name, category: form.category, amount: parseFloat(form.amount), memo: form.memo } : x
+    );
+    const nd = { ...data, others: updated };
+    setData(nd); saveData(nd); setModal(null);
   };
   const del = (id) => { const nd = { ...data, others: data.others.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
   const total = data.others.reduce((s, o) => s + o.amount, 0);
@@ -1238,7 +1281,7 @@ function OthersTab({ data, setData }) {
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
         <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>기타 자산</h2>
-        <Btn onClick={() => setModal(true)} variant="primary" size="sm">+ 자산 추가</Btn>
+        <Btn onClick={() => { resetForm(); setModal("add"); }} variant="primary" size="sm">+ 자산 추가</Btn>
       </div>
       <StatBox label="기타 자산 합계" value={fmt(total)} style={{ marginBottom: 20 }} />
       {data.others.length === 0 ? (
@@ -1256,14 +1299,17 @@ function OthersTab({ data, setData }) {
                   <div style={{ fontSize: 14, color: C.text, fontWeight: 600 }}>{fmt(o.amount)}</div>
                   {o.memo && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>{o.memo}</div>}
                 </div>
-                <Btn onClick={() => del(o.id)} size="sm" variant="danger">삭제</Btn>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <Btn onClick={() => openEdit(o)} size="sm" variant="ghost">수정</Btn>
+                  <Btn onClick={() => del(o.id)} size="sm" variant="danger">삭제</Btn>
+                </div>
               </div>
             </Card>
           ))}
         </div>
       )}
-      {modal && (
-        <Modal title="기타 자산 추가" onClose={() => setModal(false)}>
+      {(modal === "add" || modal === "edit") && (
+        <Modal title={modal === "edit" ? `수정 — ${selected?.name}` : "기타 자산 추가"} onClose={() => setModal(null)}>
           <Input label="항목명" value={form.name} onChange={(v) => setForm({ ...form, name: v })} required />
           <div style={{ marginBottom: 16 }}>
             <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>카테고리</label>
@@ -1275,8 +1321,8 @@ function OthersTab({ data, setData }) {
           <Input label="금액 (원)" value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} type="number" required />
           <Input label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} />
           <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-            <Btn onClick={() => setModal(false)} variant="ghost">취소</Btn>
-            <Btn onClick={add} variant="primary">추가</Btn>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={modal === "edit" ? editOther : add} variant="primary">{modal === "edit" ? "저장" : "추가"}</Btn>
           </div>
         </Modal>
       )}
@@ -1412,6 +1458,9 @@ const MOODS = [
 
 function DiaryTab({ data, setData }) {
   const [form, setForm] = useState({ date: today(), mood: "neutral", content: "" });
+  const [editModal, setEditModal] = useState(false);
+  const [editSelected, setEditSelected] = useState(null);
+  const [editForm, setEditForm] = useState({ date: today(), mood: "neutral", content: "" });
 
   const add = () => {
     if (!form.content.trim()) return;
@@ -1422,6 +1471,16 @@ function DiaryTab({ data, setData }) {
   };
 
   const del = (id) => { const nd = { ...data, diary_entries: data.diary_entries.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const openEditDiary = (e) => { setEditSelected(e); setEditForm({ date: e.date, mood: e.mood, content: e.content }); setEditModal(true); };
+  const saveEditDiary = () => {
+    if (!editForm.content.trim()) return;
+    const updated = data.diary_entries.map((x) =>
+      x.id === editSelected.id ? { ...x, date: editForm.date, mood: editForm.mood, content: editForm.content } : x
+    );
+    const nd = { ...data, diary_entries: updated };
+    setData(nd); saveData(nd); setEditModal(false);
+  };
 
   const moodEmoji = (m) => MOODS.find((x) => x.id === m)?.emoji || "😐";
 
@@ -1467,11 +1526,42 @@ function DiaryTab({ data, setData }) {
                   </div>
                   <p style={{ margin: 0, fontSize: 13, color: C.text, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{e.content}</p>
                 </div>
-                <Btn onClick={() => del(e.id)} size="sm" variant="danger" style={{ marginLeft: 12 }}>삭제</Btn>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginLeft: 12 }}>
+                  <Btn onClick={() => openEditDiary(e)} size="sm" variant="ghost">수정</Btn>
+                  <Btn onClick={() => del(e.id)} size="sm" variant="danger">삭제</Btn>
+                </div>
               </div>
             </Card>
           ))}
         </div>
+      )}
+      {editModal && editSelected && (
+        <Modal title="일지 수정" onClose={() => setEditModal(false)}>
+          <div style={{ display: "flex", gap: 12, marginBottom: 12 }}>
+            <div style={{ flex: "0 0 auto" }}>
+              <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>날짜</label>
+              <input type="date" value={editForm.date} onChange={(e) => setEditForm({ ...editForm, date: e.target.value })}
+                style={{ background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit" }} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>기분</label>
+              <div style={{ display: "flex", gap: 6 }}>
+                {MOODS.map((m) => (
+                  <button key={m.id} onClick={() => setEditForm({ ...editForm, mood: m.id })}
+                    style={{ padding: "6px 12px", borderRadius: 8, cursor: "pointer", fontSize: 16, border: editForm.mood === m.id ? `2px solid ${C.accent}` : `1px solid ${C.border}`, background: editForm.mood === m.id ? C.accent + "22" : C.bgInput }}
+                    title={m.label}>
+                    {m.emoji}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <Textarea label="내용" value={editForm.content} onChange={(v) => setEditForm({ ...editForm, content: v })} rows={4} />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setEditModal(false)} variant="ghost">취소</Btn>
+            <Btn onClick={saveEditDiary} variant="primary">저장</Btn>
+          </div>
+        </Modal>
       )}
     </div>
   );
@@ -1481,15 +1571,26 @@ function DiaryTab({ data, setData }) {
 // 지출 예정 탭
 // ══════════════════════════════════════════════════════════
 function SpendingPlanTab({ data, setData }) {
-  const [modal, setModal] = useState(false);
+  const [modal, setModal] = useState(null);
+  const [selected, setSelected] = useState(null);
   const [form, setForm] = useState({ date: today(), amount: "", reason: "", memo: "" });
+
+  const resetForm = () => setForm({ date: today(), amount: "", reason: "", memo: "" });
 
   const add = () => {
     if (!form.amount || !form.reason) return;
     const s = { id: Date.now().toString(), date: form.date, amount: parseFloat(form.amount), reason: form.reason, memo: form.memo };
     const nd = { ...data, spending_plans: [...data.spending_plans, s] };
-    setData(nd); saveData(nd); setModal(false);
-    setForm({ date: today(), amount: "", reason: "", memo: "" });
+    setData(nd); saveData(nd); setModal(null); resetForm();
+  };
+  const openEdit = (p) => { setSelected(p); setForm({ date: p.date, amount: String(p.amount), reason: p.reason, memo: p.memo || "" }); setModal("edit"); };
+  const editPlan = () => {
+    if (!form.amount || !form.reason) return;
+    const updated = data.spending_plans.map((x) =>
+      x.id === selected.id ? { ...x, date: form.date, amount: parseFloat(form.amount), reason: form.reason, memo: form.memo } : x
+    );
+    const nd = { ...data, spending_plans: updated };
+    setData(nd); saveData(nd); setModal(null);
   };
   const del = (id) => { const nd = { ...data, spending_plans: data.spending_plans.filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
 
@@ -1499,7 +1600,7 @@ function SpendingPlanTab({ data, setData }) {
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
         <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>지출 예정</h2>
-        <Btn onClick={() => setModal(true)} variant="primary" size="sm">+ 지출 추가</Btn>
+        <Btn onClick={() => { resetForm(); setModal("add"); }} variant="primary" size="sm">+ 지출 추가</Btn>
       </div>
       <StatBox label="지출 예정 합계" value={fmt(total)} color={C.red} />
       <div style={{ height: 16 }} />
@@ -1518,21 +1619,114 @@ function SpendingPlanTab({ data, setData }) {
                   <div style={{ fontSize: 15, fontWeight: 600, color: C.red }}>{fmt(p.amount)}</div>
                   {p.memo && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>{p.memo}</div>}
                 </div>
-                <Btn onClick={() => del(p.id)} size="sm" variant="danger">삭제</Btn>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <Btn onClick={() => openEdit(p)} size="sm" variant="ghost">수정</Btn>
+                  <Btn onClick={() => del(p.id)} size="sm" variant="danger">삭제</Btn>
+                </div>
               </div>
             </Card>
           ))}
         </div>
       )}
-      {modal && (
-        <Modal title="지출 예정 추가" onClose={() => setModal(false)}>
+      {(modal === "add" || modal === "edit") && (
+        <Modal title={modal === "edit" ? `수정 — ${selected?.reason}` : "지출 예정 추가"} onClose={() => setModal(null)}>
           <Input label="예정일" value={form.date} onChange={(v) => setForm({ ...form, date: v })} type="date" />
           <Input label="금액 (원)" value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} type="number" required placeholder="500000" />
           <Input label="지출 사유" value={form.reason} onChange={(v) => setForm({ ...form, reason: v })} required placeholder="예: 자동차 보험료 납부" />
           <Textarea label="메모 (선택)" value={form.memo} onChange={(v) => setForm({ ...form, memo: v })} placeholder="추가 참고 사항" rows={2} />
           <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-            <Btn onClick={() => setModal(false)} variant="ghost">취소</Btn>
-            <Btn onClick={add} variant="primary">추가</Btn>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={modal === "edit" ? editPlan : add} variant="primary">{modal === "edit" ? "저장" : "추가"}</Btn>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════
+// 주식 공부 탭
+// ══════════════════════════════════════════════════════════
+const STUDY_CATS = ["차트/기술분석", "기본적분석", "섹터/산업", "종목분석", "투자전략", "심리/리스크", "기타"];
+function StudyTab({ data, setData }) {
+  const [modal, setModal] = useState(null); // "add" | "edit"
+  const [selected, setSelected] = useState(null);
+  const [form, setForm] = useState({ title: "", category: "기타", content: "", source: "", date: today() });
+
+  const resetForm = () => setForm({ title: "", category: "기타", content: "", source: "", date: today() });
+
+  const add = () => {
+    if (!form.title || !form.content) return;
+    const n = { id: Date.now().toString(), title: form.title, category: form.category, content: form.content, source: form.source, date: form.date };
+    const nd = { ...data, study_notes: [n, ...(data.study_notes || [])] };
+    setData(nd); saveData(nd); setModal(null); resetForm();
+  };
+  const openEdit = (n) => {
+    setSelected(n);
+    setForm({ title: n.title, category: n.category, content: n.content, source: n.source || "", date: n.date });
+    setModal("edit");
+  };
+  const editNote = () => {
+    if (!form.title || !form.content) return;
+    const updated = (data.study_notes || []).map((x) =>
+      x.id === selected.id ? { ...x, title: form.title, category: form.category, content: form.content, source: form.source, date: form.date } : x
+    );
+    const nd = { ...data, study_notes: updated };
+    setData(nd); saveData(nd); setModal(null);
+  };
+  const del = (id) => { const nd = { ...data, study_notes: (data.study_notes || []).filter((x) => x.id !== id) }; setData(nd); saveData(nd); };
+
+  const notes = data.study_notes || [];
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 18, color: C.text }}>📚 주식 공부 노트</h2>
+        <Btn onClick={() => { resetForm(); setModal("add"); }} variant="primary" size="sm">+ 노트 추가</Btn>
+      </div>
+      {notes.length === 0 ? (
+        <Card><p style={{ color: C.textMuted, textAlign: "center", margin: "32px 0" }}>공부 노트가 없습니다. 추가해보세요.</p></Card>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {notes.map((n) => (
+            <Card key={n.id} style={{ padding: "16px 20px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                <div style={{ flex: 1 }}>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+                    <span style={{ fontWeight: 700, fontSize: 15, color: C.text }}>{n.title}</span>
+                    <Badge color={C.accent}>{n.category}</Badge>
+                    <Badge color={C.textMuted}>{n.date}</Badge>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 13, color: C.text, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{n.content}</p>
+                  {n.source && <div style={{ marginTop: 6, fontSize: 11, color: C.textMuted }}>📎 출처: {n.source}</div>}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginLeft: 14 }}>
+                  <Btn onClick={() => openEdit(n)} size="sm" variant="ghost">수정</Btn>
+                  <Btn onClick={() => del(n.id)} size="sm" variant="danger">삭제</Btn>
+                </div>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+      {(modal === "add" || modal === "edit") && (
+        <Modal title={modal === "edit" ? "노트 수정" : "공부 노트 추가"} onClose={() => setModal(null)}>
+          <Input label="제목" value={form.title} onChange={(v) => setForm({ ...form, title: v })} required placeholder="예: MACD 골든크로스 매매 전략" />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ display: "block", fontSize: 12, color: C.textMuted, marginBottom: 6, fontWeight: 500 }}>카테고리</label>
+              <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}
+                style={{ width: "100%", background: C.bgInput, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", color: C.text, fontSize: 13, fontFamily: "inherit" }}>
+                {STUDY_CATS.map((c) => <option key={c}>{c}</option>)}
+              </select>
+            </div>
+            <Input label="날짜" value={form.date} onChange={(v) => setForm({ ...form, date: v })} type="date" />
+          </div>
+          <Textarea label="내용" value={form.content} onChange={(v) => setForm({ ...form, content: v })} required placeholder="공부한 내용을 자유롭게 기록하세요..." rows={5} />
+          <Input label="출처 (선택)" value={form.source} onChange={(v) => setForm({ ...form, source: v })} placeholder="예: 유튜브 채널명, 책 제목, 블로그 URL 등" />
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <Btn onClick={() => setModal(null)} variant="ghost">취소</Btn>
+            <Btn onClick={modal === "edit" ? editNote : add} variant="primary">{modal === "edit" ? "저장" : "추가"}</Btn>
           </div>
         </Modal>
       )}
@@ -1964,6 +2158,7 @@ function App() {
         {activeTab === "others" && <OthersTab data={data} setData={setData} />}
         {activeTab === "diary" && <DiaryTab data={data} setData={setData} />}
         {activeTab === "spending" && <SpendingPlanTab data={data} setData={setData} />}
+        {activeTab === "study" && <StudyTab data={data} setData={setData} />}
         {activeTab === "scanner" && <ScannerTab data={data} setData={setData} />}
       </div>
     </div>
